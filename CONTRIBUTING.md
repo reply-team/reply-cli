@@ -24,8 +24,8 @@ server. `fetch` is stubbed, and the OAuth loopback flow is exercised against a
 local `127.0.0.1` listener with an injected browser stub. Some tests run built
 CLI processes (`dist/`) against a fake identity server on `127.0.0.1` (two
 refreshing one sign-in together, a logout during a refresh, a logout the server
-refuses), so run `npm run build` before `npm test`. CI runs the build and tests
-on Linux and Windows.
+refuses, a browser sign-in with the test as the browser), so run `npm run build`
+before `npm test`. CI runs the build and tests on Linux and Windows.
 
 `npm run smoke:hosts` is a separate check that runs `reply skills install`
 entirely inside a throwaway `HOME`/`USERPROFILE` sandbox, and proves your real
@@ -48,6 +48,15 @@ exercise for real.
   `{"error":{"status":…,"code":…,"title":…,"detail":…,"hint":…}}`.
 - Exit codes: `0` success, `1` API or runtime failure, `2` usage error.
 - Secrets are never printed; token and key fields are redacted in all output.
+
+## Signing in
+
+`reply auth login` runs the OAuth authorization-code flow with PKCE (RFC 7636)
+through the browser and a loopback listener on `127.0.0.1` (RFC 8252). The
+authorize request always carries `prompt=login`, so the identity server shows its
+sign-in form even while the browser still holds a session there; without it, a
+profile meant for a second login would be signed in silently as whoever last
+signed in from that browser.
 
 ## Credentials on disk
 

@@ -1,5 +1,6 @@
 import {describe, it, expect, beforeEach, afterEach} from 'vitest';
 import {spawn} from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import os from 'os';
@@ -14,11 +15,19 @@ const HOLD_MS = 2_000;
 
 type Seen = {path: string; user_agent?: string; body: string};
 
+// A Reply login the sign-in server can sign in, and the teams it belongs to.
+type Login = {user_id: number; username: string; teams: number[]};
+const ANN: Login = {user_id: 7, username: 'ann@example.com', teams: [21893]};
+const BOB: Login = {user_id: 8, username: 'bob@example.com', teams: [21894]};
+
 type Fake_reply = {
     url: string;
     refreshes: number;
     refresh_tokens: Set<string>;
     access_tokens: Set<string>;
+    logins: Map<string, Login>;   // access token -> the login it was issued to
+    browser_session?: Login;      // who the browser is still signed in as at the sign-in server
+    signs_in: Login;              // who the person signs in as on the sign-in form
     seen: Seen[];
     revocation_status: number;
     on_revocation?: () => void;
@@ -51,13 +60,23 @@ const send_json = (res: http.ServerResponse, status: number, body: unknown): voi
 // CLI's client. `revocation_status` set to an error makes it refuse, revoking nothing; set to 307
 // it redirects to `/moved`, which would revoke and confirm. `on_revocation` runs as a revocation
 // arrives, before it is answered.
+//
+// Its authorize endpoint acts as Reply's sign-in server does: while the browser still holds a
+// session there, it signs that session's login in without showing anything, unless the request
+// carries `prompt=login`; then it shows its form, and the person signs in as `signs_in`. It
+// accepts only the request the CLI is meant to send, and its code grant only the code it issued,
+// once, with the redirect and the PKCE verifier that go with it.
 const start_fake_reply = async(): Promise<Fake_reply>=>{
     let next = 1;
     let release_first: (() => void) | undefined;
+    const codes = new Map<string, {login: Login; redirect_uri: string; challenge: string}>();
     const fake = {
         refreshes: 0,
         refresh_tokens: new Set(['rt-0']),
         access_tokens: new Set<string>(),
+        logins: new Map<string, Login>(),
+        browser_session: undefined as Login | undefined,
+        signs_in: BOB,
         seen: [] as Seen[],
         revocation_status: 200,
         on_revocation: undefined as (() => void) | undefined,
@@ -74,6 +93,39 @@ const start_fake_reply = async(): Promise<Fake_reply>=>{
         const n = next++;
         fake.refresh_tokens.add(`rt-${n}`);
         fake.access_tokens.add(`at-${n}`);
+        return [200, {access_token: `at-${n}`, refresh_token: `rt-${n}`, expires_in: 3600, token_type: 'Bearer'}];
+    };
+
+    // [status, Location]: the redirect back to the CLI with a code, or a refusal.
+    const answer_authorize = (query: URLSearchParams): [number, string]=>{
+        const redirect_uri = query.get('redirect_uri') ?? '';
+        const challenge = query.get('code_challenge') ?? '';
+        const state = query.get('state') ?? '';
+        if (query.get('response_type') !== 'code' || query.get('client_id') !== 'Reply.Cli'
+            || query.get('code_challenge_method') !== 'S256' || !challenge || !state
+            || !/^http:\/\/127\.0\.0\.1:\d+\/callback$/.test(redirect_uri))
+        {
+            return [400, ''];
+        }
+        const login = query.get('prompt') !== 'login' && fake.browser_session ? fake.browser_session : fake.signs_in;
+        const code = `code-${next++}`;
+        codes.set(code, {login, redirect_uri, challenge});
+        return [302, `${redirect_uri}?${new URLSearchParams({code, state})}`];
+    };
+
+    const answer_code = (form: URLSearchParams): [number, unknown]=>{
+        const code = form.get('code') ?? '';
+        const grant = codes.get(code);
+        const verifier = form.get('code_verifier') ?? '';
+        if (!grant || form.get('client_id') !== 'Reply.Cli' || form.get('redirect_uri') !== grant.redirect_uri
+            || crypto.createHash('sha256').update(verifier).digest('base64url') !== grant.challenge)
+        {
+            return [400, {error: 'invalid_grant'}];
+        }
+        codes.delete(code);
+        const n = next++;
+        fake.logins.set(`at-${n}`, grant.login);
+        fake.refresh_tokens.add(`rt-${n}`);
         return [200, {access_token: `at-${n}`, refresh_token: `rt-${n}`, expires_in: 3600, token_type: 'Bearer'}];
     };
 
@@ -97,6 +149,20 @@ const start_fake_reply = async(): Promise<Fake_reply>=>{
     const server = http.createServer(async(req, res)=>{
         const body = await read_body(req);
         fake.seen.push({path: req.url ?? '', user_agent: req.headers['user-agent'], body});
+        if (req.method === 'GET' && req.url?.startsWith('/connect/authorize?'))
+        {
+            const [status, location] = answer_authorize(new URL(req.url, 'http://127.0.0.1').searchParams);
+            res.writeHead(status, location ? {Location: location} : {});
+            res.end();
+            return;
+        }
+        if (req.method === 'POST' && req.url === '/connect/token'
+            && new URLSearchParams(body).get('grant_type') === 'authorization_code')
+        {
+            const [status, answer] = answer_code(new URLSearchParams(body));
+            send_json(res, status, answer);
+            return;
+        }
         if (req.method === 'POST' && req.url === '/connect/token')
         {
             fake.refreshes += 1;
@@ -140,6 +206,12 @@ const start_fake_reply = async(): Promise<Fake_reply>=>{
         if (req.method === 'GET' && req.url === '/v3/whoami')
         {
             const token = (req.headers.authorization ?? '').replace(/^Bearer /, '');
+            const login = fake.logins.get(token);
+            if (login)
+            {
+                send_json(res, 200, {userId: login.user_id, username: login.username, teamId: login.teams[0]});
+                return;
+            }
             if (!fake.access_tokens.has(token))
             {
                 send_json(res, 401, {title: 'Unauthorized'});
@@ -169,18 +241,50 @@ const closed_url = async(): Promise<string>=>{
 
 type Run = {code: number | null; stdout: string; stderr: string};
 
-const run_cli = (args: string[], env: NodeJS.ProcessEnv, on_spawn?: () => void): Promise<Run>=>new Promise(resolve=>{
+type Run_opts = {
+    on_spawn?: () => void;
+    on_stderr?: (so_far: string) => void;   // after each chunk, with everything written so far
+};
+
+const run_cli = (args: string[], env: NodeJS.ProcessEnv, opts: Run_opts = {}): Promise<Run>=>new Promise(resolve=>{
     const child = spawn(process.execPath, [CLI, ...args], {env, stdio: ['ignore', 'pipe', 'pipe']});
-    if (on_spawn)
+    if (opts.on_spawn)
     {
-        child.on('spawn', on_spawn);
+        child.on('spawn', opts.on_spawn);
     }
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', chunk=>{ stdout += chunk; });
-    child.stderr.on('data', chunk=>{ stderr += chunk; });
+    child.stderr.on('data', chunk=>{
+        stderr += chunk;
+        opts.on_stderr?.(stderr);
+    });
     child.on('close', code=>resolve({code, stdout, stderr}));
 });
+
+const AUTHORIZE_LINK = /^\s+(http:\/\/127\.0\.0\.1:\d+\/connect\/authorize\?\S+)$/m;
+
+// One page load with no keep-alive, so the CLI's loopback isn't held open after its answer.
+const browse = (url: string): Promise<string | undefined>=>new Promise(resolve=>{
+    http.get(url, {agent: false}, res=>{
+        res.resume();
+        res.on('end', ()=>resolve(res.headers.location));
+    }).on('error', ()=>resolve(undefined));
+});
+
+// A browser sign-in with the test as the browser: it opens the link the CLI prints and follows
+// the sign-in server's redirect back to the CLI's loopback.
+const login_in_browser = (args: string[], env: NodeJS.ProcessEnv): Promise<Run>=>{
+    let opened = false;
+    return run_cli(args, env, {on_stderr: so_far=>{
+        const link = AUTHORIZE_LINK.exec(so_far)?.[1];
+        if (link && !opened)
+        {
+            opened = true;
+            void browse(link).then(back=>back && browse(back));
+        }
+    }});
+};
 
 const until = async(done: () => boolean, ms = 10_000): Promise<void>=>{
     const end = Date.now() + ms;
@@ -202,6 +306,19 @@ const isolated_env = (dir: string, extra: NodeJS.ProcessEnv = {}): NodeJS.Proces
         REPLY_CONFIG_DIR: dir, REPLY_PROFILE: PROFILE, REPLY_NO_UPDATE_CHECK: '1',
         HOME: dir, USERPROFILE: dir, APPDATA: dir, XDG_CONFIG_HOME: dir,
     }, extra);
+};
+
+// The isolated env with no browser opener on PATH, so no real browser starts: the CLI's attempt
+// to open one fails quietly, and the test is the browser.
+const browser_env = (dir: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv=>{
+    const no_bin = path.join(dir, 'no-bin');
+    fs.mkdirSync(no_bin, {recursive: true});
+    const env = Object.fromEntries(Object.entries(isolated_env(dir, extra)).filter(([name])=>name.toUpperCase() !== 'PATH'));
+    return {...env, PATH: no_bin};
+};
+
+const configure = (dir: string, profiles: Record<string, unknown>): void=>{
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({profiles}));
 };
 
 const oauth_record = (expires_at: number)=>({type: 'oauth', access_token: 'at-0', refresh_token: 'rt-0', expires_at});
@@ -270,7 +387,7 @@ describe('reply processes against one sign-in', ()=>{
 
         const whoami = run_cli(['auth', 'whoami', '--json'], env);
         await until(()=>fake.refreshes === 1);
-        const logout = await run_cli(['auth', 'logout', '--json'], env, ()=>setTimeout(fake.release, HOLD_MS));
+        const logout = await run_cli(['auth', 'logout', '--json'], env, {on_spawn: ()=>setTimeout(fake.release, HOLD_MS)});
         const refreshed = await whoami;
 
         expect([refreshed.code, logout.code], refreshed.stderr + logout.stderr).toEqual([0, 0]);
@@ -371,5 +488,42 @@ describe('reply processes against one sign-in', ()=>{
         expect(stored(dir)).toBeUndefined();
         expect(fake.seen.map(s=>s.path)).toEqual(['/connect/revocation']);
         expect(fake.seen[0].body).not.toMatch(/stored-key|env-key|flag-key/);
+    }, 30_000);
+});
+
+describe('reply auth login against the sign-in server', ()=>{
+    let dir: string;
+    let fake: Fake_reply;
+
+    beforeEach(async()=>{
+        expect(fs.existsSync(CLI), `${CLI} is missing: run \`npm run build\` first`).toBe(true);
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reply-login-'));
+        fake = await start_fake_reply();
+    });
+
+    afterEach(async()=>{
+        await fake.close();
+        fs.rmSync(dir, {recursive: true, force: true});
+    });
+
+    // Breaks if the sign-in link stops asking for the sign-in server's form (prompt=login): a browser
+    // still signed in there as one login then signs a profile meant for another in as the first,
+    // without showing anything.
+    it('a browser sign-in asks who signs in, though the browser is still signed in as someone else', async()=>{
+        configure(dir, {[PROFILE]: {authority: fake.url, api_base: fake.url}});
+        fake.browser_session = ANN;
+        fake.signs_in = BOB;
+
+        const login = await login_in_browser(['auth', 'login', '--json'], browser_env(dir));
+
+        expect(login.code, login.stderr).toBe(0);
+        const asked = fake.seen.filter(s=>s.path.startsWith('/connect/authorize?'));
+        expect(asked).not.toHaveLength(0);
+        expect(asked.map(s=>new URL(s.path, fake.url).searchParams.get('prompt'))).toEqual(asked.map(()=>'login'));
+        expect(JSON.parse(login.stdout)).toEqual({
+            logged_in: true, method: 'oauth', profile: PROFILE, user: {id: 8, username: 'bob@example.com', team_id: 21894},
+        });
+        expect(fake.logins.get((stored(dir) as {access_token: string}).access_token)).toBe(BOB);
+        expect(login.stdout + login.stderr).not.toMatch(/[ar]t-\d/);
     }, 30_000);
 });

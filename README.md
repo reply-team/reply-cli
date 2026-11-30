@@ -102,6 +102,9 @@ Log in through your browser with OAuth:
 reply auth login
 ```
 
+The sign-in page always asks who signs in, even while your browser is still signed in to Reply,
+so a profile never ends up signed in as whoever used that browser last.
+
 Or store an API key, read from stdin so it never lands in your shell history:
 
 ```sh

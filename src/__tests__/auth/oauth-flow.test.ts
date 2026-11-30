@@ -68,7 +68,9 @@ describe('auth/oauth-flow', ()=>{
     });
 
     describe('build_authorize_url', ()=>{
-        it('targets /connect/authorize with code+PKCE+state params', ()=>{
+        // The prompt breaks if it goes missing: a browser still signed in at the sign-in server would
+        // sign the profile in as that session's login without showing anything.
+        it('targets /connect/authorize with code+PKCE+state params, asking the sign-in server for its form', ()=>{
             const url = build_authorize_url({
                 authority: AUTHORITY, client_id: CLIENT_ID,
                 redirect_uri: 'http://127.0.0.1:5000/callback',
@@ -82,6 +84,7 @@ describe('auth/oauth-flow', ()=>{
             expect(u.searchParams.get('code_challenge')).toBe('CHAL');
             expect(u.searchParams.get('code_challenge_method')).toBe('S256');
             expect(u.searchParams.get('state')).toBe('STATE');
+            expect(u.searchParams.get('prompt')).toBe('login');
             expect(u.searchParams.get('scope')).toContain('offline_access');
         });
 
