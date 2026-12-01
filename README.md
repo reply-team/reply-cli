@@ -111,6 +111,15 @@ Or store an API key, read from stdin so it never lands in your shell history:
 reply auth login --with-token
 ```
 
+A new sign-in, by browser or `--with-token`, checks the profile's pinned team (see
+[Teams](#teams)) against the teams the new login can act in, read as `reply team list`
+reads them. A pinned team the login isn't in is cleared, as `reply profile unset <profile>
+team-id` clears it, and a line on stderr names it; with `--json` the result carries it as
+`cleared_team_id`. A pinned team the login is in stays, and nothing is said. If the teams
+can't be read (a refusal, a network error, no answer within 20 s), the sign-in is kept, so
+is the pin, and a line on stderr says the pin wasn't checked. A team given to the login
+itself with `--team-id` or `REPLY_TEAM_ID` isn't stored, so it's never cleared.
+
 Inspect and manage the active credential:
 
 ```sh
@@ -176,8 +185,8 @@ reply profile delete ally                       # remove it and its stored crede
 
 `profile set` takes `--team-id`, and `--authority` / `--api-base` for pointing a
 profile at a non-production backend. Naming `default` edits the built-in
-profile, which is how you pin a team for everything without creating a profile
-first:
+profile, which is how you pin a team without creating a profile first (a pin
+belongs to its profile alone; named profiles don't use `default`'s):
 
 ```sh
 reply profile set default --team-id 1045
@@ -191,8 +200,10 @@ must be `http(s)` URLs.
 ## Teams
 
 A profile can pin a team (workspace); it's sent as `X-TEAM-ID`, with precedence
-`--team-id` → `REPLY_TEAM_ID` → the profile's team. The `team` command sees and
-sets the **current profile's** team:
+`--team-id` → `REPLY_TEAM_ID` → the profile's team. A pin belongs to the profile it
+was set on: no other profile sends it, `default`'s included. A new sign-in clears its
+profile's pin when the new login isn't in that team (see [Authentication](#authentication)).
+The `team` command sees and sets the **current profile's** team:
 
 ```sh
 reply team list            # teams you can act in (* marks the profile's team)

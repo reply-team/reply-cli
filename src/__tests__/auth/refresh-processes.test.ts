@@ -13,21 +13,40 @@ const PROFILE = 'race';
 // Long enough for a second process to start and reach the sign-in server while the first waits.
 const HOLD_MS = 2_000;
 
-type Seen = {path: string; user_agent?: string; body: string};
+type Seen = {path: string; user_agent?: string; team_id?: string; body: string};
 
-// A Reply login the sign-in server can sign in, and the teams it belongs to.
-type Login = {user_id: number; username: string; teams: number[]};
+// A Reply login the sign-in server can sign in, or an API key's user, and the teams it is in.
+type Login = {user_id: number; username: string; teams: number[]; api_key?: boolean};
 const ANN: Login = {user_id: 7, username: 'ann@example.com', teams: [21893]};
 const BOB: Login = {user_id: 8, username: 'bob@example.com', teams: [21894]};
+
+const team_options = (login: Login)=>login.teams.map(t=>({teamId: t, teamName: `Team ${t}`}));
+
+// The team a request acts in, as Reply resolves it before any endpoint runs: the X-TEAM-ID asked
+// for when the login is in it, else the login's only team; a refusal lists every team the login is
+// in. An API key acts as its own user and ignores the header.
+const team_of = (login: Login, header: string | string[] | undefined): number | [number, unknown]=>{
+    if (typeof header === 'string' && header && !login.api_key)
+    {
+        return login.teams.includes(Number(header))
+            ? Number(header)
+            : [403, {code: 'TEAM_NOT_ACCESSIBLE', title: 'The requested team is not one you can act in', teams: team_options(login)}];
+    }
+    return login.teams.length === 1 || login.api_key
+        ? login.teams[0]
+        : [403, {code: 'TEAM_REQUIRED', title: 'Choose a team', teams: team_options(login)}];
+};
 
 type Fake_reply = {
     url: string;
     refreshes: number;
     refresh_tokens: Set<string>;
     access_tokens: Set<string>;
-    logins: Map<string, Login>;   // access token -> the login it was issued to
+    logins: Map<string, Login>;   // access token or API key -> whose it is
     browser_session?: Login;      // who the browser is still signed in as at the sign-in server
     signs_in: Login;              // who the person signs in as on the sign-in form
+    team_users_refusal?: [number, unknown];   // the teams read's answer, instead of the teams
+    on_team_users?: () => void;
     seen: Seen[];
     revocation_status: number;
     on_revocation?: () => void;
@@ -66,6 +85,10 @@ const send_json = (res: http.ServerResponse, status: number, body: unknown): voi
 // carries `prompt=login`; then it shows its form, and the person signs in as `signs_in`. It
 // accepts only the request the CLI is meant to send, and its code grant only the code it issued,
 // once, with the redirect and the PKCE verifier that go with it.
+//
+// Its API resolves the team of a request as Reply does, before any endpoint runs (`team_of`), and
+// `/v3/whoami/team-users` lists the teams of the login it resolved. `team_users_refusal` makes that
+// read refuse instead; `on_team_users` runs as it arrives, before it is answered.
 const start_fake_reply = async(): Promise<Fake_reply>=>{
     let next = 1;
     let release_first: (() => void) | undefined;
@@ -77,6 +100,8 @@ const start_fake_reply = async(): Promise<Fake_reply>=>{
         logins: new Map<string, Login>(),
         browser_session: undefined as Login | undefined,
         signs_in: BOB,
+        team_users_refusal: undefined as [number, unknown] | undefined,
+        on_team_users: undefined as (() => void) | undefined,
         seen: [] as Seen[],
         revocation_status: 200,
         on_revocation: undefined as (() => void) | undefined,
@@ -148,7 +173,11 @@ const start_fake_reply = async(): Promise<Fake_reply>=>{
 
     const server = http.createServer(async(req, res)=>{
         const body = await read_body(req);
-        fake.seen.push({path: req.url ?? '', user_agent: req.headers['user-agent'], body});
+        const team_header = req.headers['x-team-id'];
+        fake.seen.push({
+            path: req.url ?? '', user_agent: req.headers['user-agent'],
+            ...(typeof team_header === 'string' ? {team_id: team_header} : {}), body,
+        });
         if (req.method === 'GET' && req.url?.startsWith('/connect/authorize?'))
         {
             const [status, location] = answer_authorize(new URL(req.url, 'http://127.0.0.1').searchParams);
@@ -209,7 +238,13 @@ const start_fake_reply = async(): Promise<Fake_reply>=>{
             const login = fake.logins.get(token);
             if (login)
             {
-                send_json(res, 200, {userId: login.user_id, username: login.username, teamId: login.teams[0]});
+                const team = team_of(login, team_header);
+                if (Array.isArray(team))
+                {
+                    send_json(res, ...team);
+                    return;
+                }
+                send_json(res, 200, {userId: login.user_id, username: login.username, teamId: team});
                 return;
             }
             if (!fake.access_tokens.has(token))
@@ -218,6 +253,29 @@ const start_fake_reply = async(): Promise<Fake_reply>=>{
                 return;
             }
             send_json(res, 200, {userId: 7, username: 'ann@example.com', teamId: 3});
+            return;
+        }
+        if (req.method === 'GET' && req.url === '/v3/whoami/team-users')
+        {
+            fake.on_team_users?.();
+            const login = fake.logins.get((req.headers.authorization ?? '').replace(/^Bearer /, ''));
+            if (!login)
+            {
+                send_json(res, 401, {title: 'Unauthorized'});
+                return;
+            }
+            if (fake.team_users_refusal)
+            {
+                send_json(res, ...fake.team_users_refusal);
+                return;
+            }
+            const team = team_of(login, team_header);
+            if (Array.isArray(team))
+            {
+                send_json(res, ...team);
+                return;
+            }
+            send_json(res, 200, team_options(login).map(t=>({...t, userId: login.user_id})));
             return;
         }
         send_json(res, 404, {title: 'Not found'});
@@ -244,14 +302,16 @@ type Run = {code: number | null; stdout: string; stderr: string};
 type Run_opts = {
     on_spawn?: () => void;
     on_stderr?: (so_far: string) => void;   // after each chunk, with everything written so far
+    input?: string;                          // stdin's content; without it, stdin is empty
 };
 
 const run_cli = (args: string[], env: NodeJS.ProcessEnv, opts: Run_opts = {}): Promise<Run>=>new Promise(resolve=>{
-    const child = spawn(process.execPath, [CLI, ...args], {env, stdio: ['ignore', 'pipe', 'pipe']});
+    const child = spawn(process.execPath, [CLI, ...args], {env, stdio: ['pipe', 'pipe', 'pipe']});
     if (opts.on_spawn)
     {
         child.on('spawn', opts.on_spawn);
     }
+    child.stdin.end(opts.input);
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', chunk=>{ stdout += chunk; });
@@ -263,6 +323,9 @@ const run_cli = (args: string[], env: NodeJS.ProcessEnv, opts: Run_opts = {}): P
 });
 
 const AUTHORIZE_LINK = /^\s+(http:\/\/127\.0\.0\.1:\d+\/connect\/authorize\?\S+)$/m;
+
+// stderr without its colours, which CI and Windows turn on.
+const plain = (text: string): string=>text.replace(/\x1b\[[0-9;]*m/g, '');
 
 // One page load with no keep-alive, so the CLI's loopback isn't held open after its answer.
 const browse = (url: string): Promise<string | undefined>=>new Promise(resolve=>{
@@ -277,7 +340,7 @@ const browse = (url: string): Promise<string | undefined>=>new Promise(resolve=>
 const login_in_browser = (args: string[], env: NodeJS.ProcessEnv): Promise<Run>=>{
     let opened = false;
     return run_cli(args, env, {on_stderr: so_far=>{
-        const link = AUTHORIZE_LINK.exec(so_far)?.[1];
+        const link = AUTHORIZE_LINK.exec(plain(so_far))?.[1];
         if (link && !opened)
         {
             opened = true;
@@ -320,6 +383,12 @@ const browser_env = (dir: string, extra: NodeJS.ProcessEnv = {}): NodeJS.Process
 const configure = (dir: string, profiles: Record<string, unknown>): void=>{
     fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({profiles}));
 };
+
+const profiles_of = (dir: string): unknown=>JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')).profiles;
+
+// What a sign-in said on stderr, besides the lines that hand the link to the browser.
+const said = (r: Run): string[]=>plain(r.stderr).split('\n').filter(line=>line.trim() !== ''
+    && !line.startsWith('Opening your browser') && !line.startsWith('If it doesn\'t open') && !AUTHORIZE_LINK.test(line));
 
 const oauth_record = (expires_at: number)=>({type: 'oauth', access_token: 'at-0', refresh_token: 'rt-0', expires_at});
 
@@ -525,5 +594,134 @@ describe('reply auth login against the sign-in server', ()=>{
         });
         expect(fake.logins.get((stored(dir) as {access_token: string}).access_token)).toBe(BOB);
         expect(login.stdout + login.stderr).not.toMatch(/[ar]t-\d/);
+    }, 30_000);
+
+    const backend = ()=>({authority: fake.url, api_base: fake.url});
+    const stored_login = (): Login | undefined=>fake.logins.get((stored(dir) as {access_token: string}).access_token);
+
+    // Breaks if a new sign-in keeps a team pin its login is not in: every request of the profile is
+    // then refused (TEAM_NOT_ACCESSIBLE) until someone clears the pin by hand. Breaks too if the clear
+    // takes anything else of the profile with it, goes unsaid, or prints a token or a key, for a
+    // browser sign-in or for an API key stored with --with-token.
+    it('a sign-in whose login is not in the profile\'s pinned team clears the pin, and says so', async()=>{
+        configure(dir, {[PROFILE]: {...backend(), team_id: 21893}});
+        const browser = await login_in_browser(['auth', 'login', '--json'], browser_env(dir));
+
+        expect(browser.code, browser.stderr).toBe(0);
+        expect(profiles_of(dir)).toEqual({[PROFILE]: backend()});
+        expect(JSON.parse(browser.stdout)).toEqual({
+            logged_in: true, method: 'oauth', profile: PROFILE,
+            user: {id: 8, username: 'bob@example.com', team_id: 21894}, cleared_team_id: 21893,
+        });
+        expect(said(browser)).toEqual([expect.stringContaining('21893')]);
+        expect(stored_login()).toBe(BOB);
+
+        configure(dir, {[PROFILE]: {...backend(), team_id: 21893}});
+        fake.logins.set('key-bob', {...BOB, api_key: true});
+        const with_token = await run_cli(['auth', 'login', '--with-token', '--json'], isolated_env(dir), {input: 'key-bob\n'});
+
+        expect(with_token.code, with_token.stderr).toBe(0);
+        expect(profiles_of(dir)).toEqual({[PROFILE]: backend()});
+        expect(JSON.parse(with_token.stdout)).toEqual({
+            logged_in: true, method: 'api_key', profile: PROFILE,
+            user: {id: 8, username: 'bob@example.com', team_id: 21894}, cleared_team_id: 21893,
+        });
+        expect(said(with_token)).toEqual([expect.stringContaining('21893')]);
+        expect(stored(dir)).toMatchObject({type: 'api_key', key: 'key-bob'});
+
+        for (const r of [browser, with_token])
+        {
+            expect(r.stdout + r.stderr).not.toMatch(/[ar]t-\d|key-bob/);
+        }
+    }, 30_000);
+
+    // Breaks if a pin the new login is in is cleared or remarked on: every sign-in would undo, or
+    // question, a team someone chose.
+    it('a pinned team the new login is in stays, and nothing is said of it', async()=>{
+        configure(dir, {[PROFILE]: {...backend(), team_id: 21895}});
+        fake.signs_in = {...BOB, teams: [21894, 21895]};
+
+        const login = await login_in_browser(['auth', 'login', '--json'], browser_env(dir));
+
+        expect(login.code, login.stderr).toBe(0);
+        expect(profiles_of(dir)).toEqual({[PROFILE]: {...backend(), team_id: 21895}});
+        expect(JSON.parse(login.stdout)).toEqual({
+            logged_in: true, method: 'oauth', profile: PROFILE, user: {id: 8, username: 'bob@example.com', team_id: 21895},
+        });
+        expect(said(login)).toEqual([]);
+    }, 30_000);
+
+    // Breaks if a sign-in clears or sends another profile's pin: a pin belongs to the profile it was
+    // set on, and `default`'s is no exception.
+    it('a sign-in leaves another profile\'s pin alone, and does not send it', async()=>{
+        configure(dir, {default: {team_id: 21893}, [PROFILE]: backend()});
+
+        const login = await login_in_browser(['auth', 'login', '--json'], browser_env(dir));
+
+        expect(login.code, login.stderr).toBe(0);
+        expect(profiles_of(dir)).toEqual({default: {team_id: 21893}, [PROFILE]: backend()});
+        expect(JSON.parse(login.stdout)).toEqual({
+            logged_in: true, method: 'oauth', profile: PROFILE, user: {id: 8, username: 'bob@example.com', team_id: 21894},
+        });
+        expect(said(login)).toEqual([]);
+        const api_requests = fake.seen.filter(s=>s.path.startsWith('/v3/'));
+        expect(api_requests).not.toHaveLength(0);
+        expect(api_requests.map(s=>s.team_id)).toEqual(api_requests.map(()=>undefined));
+    }, 30_000);
+
+    // Breaks if a sign-in is lost, or its pin cleared, because the teams could not be read: the
+    // sign-in is stored before the read, and a pin nobody could judge stays. Breaks too if that goes
+    // unsaid.
+    it('a sign-in whose teams cannot be read keeps the sign-in and the pin, and says the pin was not checked', async()=>{
+        configure(dir, {[PROFILE]: {...backend(), team_id: 21893}});
+        fake.team_users_refusal = [403, {code: 'forbidden', title: 'Forbidden'}];
+
+        const login = await login_in_browser(['auth', 'login', '--json'], browser_env(dir));
+
+        expect(login.code, login.stderr).toBe(0);
+        expect(stored_login()).toBe(BOB);
+        expect(profiles_of(dir)).toEqual({[PROFILE]: {...backend(), team_id: 21893}});
+        expect(JSON.parse(login.stdout)).toEqual({logged_in: true, method: 'oauth', profile: PROFILE});
+        expect(said(login).filter(line=>line.includes('21893'))).toEqual([expect.stringContaining('HTTP 403')]);
+    }, 30_000);
+
+    // Breaks if a team given to the login itself, by --team-id or REPLY_TEAM_ID, is taken for the
+    // profile's pin: it is never stored, so it is neither cleared nor written, and the pin checked is
+    // still the stored one.
+    it('a team given to the login itself is not the profile\'s pin, and is neither cleared nor stored', async()=>{
+        const given: Array<[string[], NodeJS.ProcessEnv]> = [[['--team-id', '999'], {}], [[], {REPLY_TEAM_ID: '999'}]];
+        for (const [args, extra] of given)
+        {
+            configure(dir, {[PROFILE]: {...backend(), team_id: 21894}});
+
+            const login = await login_in_browser(['auth', 'login', '--json', ...args], browser_env(dir, extra));
+
+            expect(login.code, login.stderr).toBe(0);
+            expect(profiles_of(dir)).toEqual({[PROFILE]: {...backend(), team_id: 21894}});
+            expect(JSON.parse(login.stdout)).not.toHaveProperty('cleared_team_id');
+            expect(said(login).filter(line=>/999|21894/.test(line))).toEqual([]);
+        }
+    }, 30_000);
+
+    // Breaks if the check clears a pin after another sign-in replaced the one whose teams it read:
+    // the pin would be judged by credentials no longer stored. The record is read again, under the
+    // credentials lock, before anything is cleared.
+    it('a pin is left alone when the stored sign-in changes while its teams are read', async()=>{
+        configure(dir, {[PROFILE]: {...backend(), team_id: 21893}});
+        fake.on_team_users = ()=>{
+            // What a sign-in as ann, stored meanwhile by another process, leaves.
+            fake.logins.set('at-ann', ANN);
+            fs.writeFileSync(path.join(dir, 'credentials.json'), JSON.stringify({
+                [PROFILE]: {type: 'oauth', access_token: 'at-ann', refresh_token: 'rt-ann', expires_at: Date.now() + 3_600_000},
+            }));
+        };
+
+        const login = await login_in_browser(['auth', 'login', '--json'], browser_env(dir));
+
+        expect(login.code, login.stderr).toBe(0);
+        expect(profiles_of(dir)).toEqual({[PROFILE]: {...backend(), team_id: 21893}});
+        expect(JSON.parse(login.stdout)).not.toHaveProperty('cleared_team_id');
+        expect(said(login).filter(line=>line.includes('21893'))).toEqual([expect.stringContaining('changed')]);
+        expect(fs.existsSync(path.join(dir, 'credentials.json.lock'))).toBe(false);
     }, 30_000);
 });

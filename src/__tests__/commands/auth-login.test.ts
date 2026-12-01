@@ -1,9 +1,13 @@
 import {describe, it, expect, beforeEach, vi} from 'vitest';
+import http from 'http';
+import type {AddressInfo} from 'net';
 
+const real_fetch = globalThis.fetch;
 const mock_fetch = vi.fn();
 vi.stubGlobal('fetch', mock_fetch);
 
 import {handle_login, handle_login_token, handle_whoami} from '../../commands/auth';
+import {check_team_pin} from '../../auth/team-pin';
 import type {Cli_context} from '../../context';
 import type {CredentialStore, Oauth_record, Credential_record} from '../../credentials/types';
 import {Api_error} from '../../utils/errors';
@@ -78,5 +82,27 @@ describe('handle_whoami — ephemeral credentials are never written to disk', ()
         const store = make_store();
         await handle_whoami(make_ctx(store), {apiKey: 'ephemeral-key'});
         expect(store.set).not.toHaveBeenCalled();
+    });
+});
+
+describe('check_team_pin — a teams read that never answers', ()=>{
+    beforeEach(()=>{ vi.clearAllMocks(); });
+
+    // Breaks if the teams read has no time limit: a sign-in, already stored, would then wait forever
+    // on an API that takes the request and never answers.
+    it('gives up after its time limit, keeping the pin and saying why', async()=>{
+        const server = http.createServer(()=>{ /* takes the request and never answers */ });
+        await new Promise<void>(resolve=>server.listen(0, '127.0.0.1', resolve));
+        const {port} = server.address() as AddressInfo;
+        mock_fetch.mockImplementation(real_fetch);
+        try {
+            const ctx = {...make_ctx(make_store()), api_base: `http://127.0.0.1:${port}`, team_id: 21893};
+            expect(await check_team_pin({ctx, token: 'AT', headers: {}, still_stored: ()=>true, timeout_ms: 100}))
+                .toEqual({state: 'unchecked', team_id: 21893, reason: 'no answer within 0.1 s'});
+        } finally {
+            mock_fetch.mockReset();
+            server.closeAllConnections();
+            await new Promise<void>(resolve=>server.close(()=>resolve()));
+        }
     });
 });

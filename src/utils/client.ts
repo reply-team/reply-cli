@@ -37,6 +37,7 @@ const TLS_HANDSHAKE_CODES = [
 type Request_opts = {
     headers?: Record<string, string>;   // extra request headers (e.g. X-TEAM-ID)
     kind?: Call_kind;                   // default: GET is a read, any other method a write
+    signal?: AbortSignal;               // ends the request, and its retries, when it aborts
 };
 
 const hint_for = (status: number): string | undefined=>{
@@ -168,7 +169,7 @@ const send = async(url: string, init: RequestInit, kind: Call_kind): Promise<{re
                         + 'check before repeating a raw reply api write.',
                 });
             }
-            if (!can_retry)
+            if (!can_retry || init.signal?.aborted)
             {
                 throw new RuntimeError('Network request failed.', {
                     code: 'network',
@@ -213,7 +214,7 @@ const request = async<T = unknown>(
         'User-Agent': user_agent(),   // identifies CLI traffic for telemetry
         ...(opts.headers ?? {}),
     };
-    const init: RequestInit = {method, headers};
+    const init: RequestInit = {method, headers, ...(opts.signal ? {signal: opts.signal} : {})};
     if (body !== undefined)
     {
         init.body = JSON.stringify(body);
@@ -262,7 +263,7 @@ const request_raw = async(
         ...(opts.headers ?? {}),
     };
     const body_str = body !== undefined ? JSON.stringify(body) : undefined;
-    const init: RequestInit = {method, headers};
+    const init: RequestInit = {method, headers, ...(opts.signal ? {signal: opts.signal} : {})};
     if (body_str !== undefined)
     {
         init.body = body_str;
