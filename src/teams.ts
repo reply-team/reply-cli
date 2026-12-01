@@ -44,13 +44,13 @@ const parse_teams = (raw: unknown): Team[]=>{
     return out;
 };
 
-type Teams_deps = {api_base: string; token: string; headers?: Record<string, string>};
+type Teams_deps = {api_base: string; token: string; headers?: Record<string, string>; signal?: AbortSignal};
 
 // A personal (non-org) account has exactly one team — its own — which team-users
 // won't list but whoami reports. Return that single team ({team_name} unknown).
 const single_team_from_whoami = async(deps: Teams_deps): Promise<Team[]>=>{
     const {status, data} = await request_raw(
-        deps.api_base, deps.token, 'GET', WHOAMI_ENDPOINT, undefined, {headers: deps.headers});
+        deps.api_base, deps.token, 'GET', WHOAMI_ENDPOINT, undefined, {headers: deps.headers, signal: deps.signal});
     if (status >= 200 && status < 300 && typeof data === 'object' && data !== null)
     {
         const id = (data as Record<string, unknown>).teamId;
@@ -69,7 +69,7 @@ const single_team_from_whoami = async(deps: Teams_deps): Promise<Team[]>=>{
 // decides how to degrade.
 const resolve_my_teams = async(deps: Teams_deps): Promise<Team[]>=>{
     const {status, data} = await request_raw(
-        deps.api_base, deps.token, 'GET', TEAM_USERS_ENDPOINT, undefined, {headers: deps.headers});
+        deps.api_base, deps.token, 'GET', TEAM_USERS_ENDPOINT, undefined, {headers: deps.headers, signal: deps.signal});
     if (status >= 200 && status < 300)
     {
         return parse_teams(data);

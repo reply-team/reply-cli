@@ -329,10 +329,13 @@ const delete_profile_def = (name: string, env: Env = process.env): {was_current:
 // Clear one config field on a profile, reverting it to inherited (URLs) or unset
 // (team_id). `default` is allowed (to clear an override / team pin). Never touches
 // the profile name or credentials. Idempotent — a no-op returns {changed:false}.
+// With only_if, the field is cleared only while only_if holds for its value, decided
+// on the same read the write rewrites.
 const unset_profile_field = (
     name: string,
     field: Clearable_field,
     env: Env = process.env,
+    only_if?: (value: unknown) => boolean,
 ): {changed: boolean}=>{
     if (!CLEARABLE_FIELDS.includes(field))
     {
@@ -349,7 +352,7 @@ const unset_profile_field = (
         });
     }
     const def: Profile_def = {...(profiles[name] ?? {})};
-    if (!(field in def))
+    if (!(field in def) || (only_if && !only_if((def as Record<string, unknown>)[field])))
     {
         return {changed: false};
     }
@@ -369,5 +372,5 @@ const set_current_profile = (name: string, env: Env = process.env): void=>{
     write_config(cfg, env);
 };
 
-export {resolve_profile, current_profile_name, list_profiles, set_current_profile, add_profile, set_profile, rename_profile_def, delete_profile_def, unset_profile_field, describe_profile, EMBEDDED, PROD};
+export {resolve_profile, current_profile_name, list_profiles, set_current_profile, add_profile, set_profile, rename_profile_def, delete_profile_def, unset_profile_field, describe_profile, read_team_id, EMBEDDED, PROD};
 export type {Profile, Profile_fields, Clearable_field, Profile_description};

@@ -37,6 +37,9 @@ const build_authorize_url = (p: {
         code_challenge: p.challenge,
         code_challenge_method: 'S256',
         state: p.state,
+        // Without it, a browser still signed in at the sign-in server signs this profile in as that
+        // session's login without showing anything, so a second profile silently becomes the first.
+        prompt: 'login',
     }).toString();
     return url.toString();
 };

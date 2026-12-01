@@ -1,5 +1,6 @@
 import {describe, it, expect, beforeEach, afterEach} from 'vitest';
 import {spawn} from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import os from 'os';
@@ -12,13 +13,40 @@ const PROFILE = 'race';
 // Long enough for a second process to start and reach the sign-in server while the first waits.
 const HOLD_MS = 2_000;
 
-type Seen = {path: string; user_agent?: string; body: string};
+type Seen = {path: string; user_agent?: string; team_id?: string; body: string};
+
+// A Reply login the sign-in server can sign in, or an API key's user, and the teams it is in.
+type Login = {user_id: number; username: string; teams: number[]; api_key?: boolean};
+const ANN: Login = {user_id: 7, username: 'ann@example.com', teams: [21893]};
+const BOB: Login = {user_id: 8, username: 'bob@example.com', teams: [21894]};
+
+const team_options = (login: Login)=>login.teams.map(t=>({teamId: t, teamName: `Team ${t}`}));
+
+// The team a request acts in, as Reply resolves it before any endpoint runs: the X-TEAM-ID asked
+// for when the login is in it, else the login's only team; a refusal lists every team the login is
+// in. An API key acts as its own user and ignores the header.
+const team_of = (login: Login, header: string | string[] | undefined): number | [number, unknown]=>{
+    if (typeof header === 'string' && header && !login.api_key)
+    {
+        return login.teams.includes(Number(header))
+            ? Number(header)
+            : [403, {code: 'TEAM_NOT_ACCESSIBLE', title: 'The requested team is not one you can act in', teams: team_options(login)}];
+    }
+    return login.teams.length === 1 || login.api_key
+        ? login.teams[0]
+        : [403, {code: 'TEAM_REQUIRED', title: 'Choose a team', teams: team_options(login)}];
+};
 
 type Fake_reply = {
     url: string;
     refreshes: number;
     refresh_tokens: Set<string>;
     access_tokens: Set<string>;
+    logins: Map<string, Login>;   // access token or API key -> whose it is
+    browser_session?: Login;      // who the browser is still signed in as at the sign-in server
+    signs_in: Login;              // who the person signs in as on the sign-in form
+    team_users_refusal?: [number, unknown];   // the teams read's answer, instead of the teams
+    on_team_users?: () => void;
     seen: Seen[];
     revocation_status: number;
     on_revocation?: () => void;
@@ -51,13 +79,29 @@ const send_json = (res: http.ServerResponse, status: number, body: unknown): voi
 // CLI's client. `revocation_status` set to an error makes it refuse, revoking nothing; set to 307
 // it redirects to `/moved`, which would revoke and confirm. `on_revocation` runs as a revocation
 // arrives, before it is answered.
+//
+// Its authorize endpoint acts as Reply's sign-in server does: while the browser still holds a
+// session there, it signs that session's login in without showing anything, unless the request
+// carries `prompt=login`; then it shows its form, and the person signs in as `signs_in`. It
+// accepts only the request the CLI is meant to send, and its code grant only the code it issued,
+// once, with the redirect and the PKCE verifier that go with it.
+//
+// Its API resolves the team of a request as Reply does, before any endpoint runs (`team_of`), and
+// `/v3/whoami/team-users` lists the teams of the login it resolved. `team_users_refusal` makes that
+// read refuse instead; `on_team_users` runs as it arrives, before it is answered.
 const start_fake_reply = async(): Promise<Fake_reply>=>{
     let next = 1;
     let release_first: (() => void) | undefined;
+    const codes = new Map<string, {login: Login; redirect_uri: string; challenge: string}>();
     const fake = {
         refreshes: 0,
         refresh_tokens: new Set(['rt-0']),
         access_tokens: new Set<string>(),
+        logins: new Map<string, Login>(),
+        browser_session: undefined as Login | undefined,
+        signs_in: BOB,
+        team_users_refusal: undefined as [number, unknown] | undefined,
+        on_team_users: undefined as (() => void) | undefined,
         seen: [] as Seen[],
         revocation_status: 200,
         on_revocation: undefined as (() => void) | undefined,
@@ -74,6 +118,39 @@ const start_fake_reply = async(): Promise<Fake_reply>=>{
         const n = next++;
         fake.refresh_tokens.add(`rt-${n}`);
         fake.access_tokens.add(`at-${n}`);
+        return [200, {access_token: `at-${n}`, refresh_token: `rt-${n}`, expires_in: 3600, token_type: 'Bearer'}];
+    };
+
+    // [status, Location]: the redirect back to the CLI with a code, or a refusal.
+    const answer_authorize = (query: URLSearchParams): [number, string]=>{
+        const redirect_uri = query.get('redirect_uri') ?? '';
+        const challenge = query.get('code_challenge') ?? '';
+        const state = query.get('state') ?? '';
+        if (query.get('response_type') !== 'code' || query.get('client_id') !== 'Reply.Cli'
+            || query.get('code_challenge_method') !== 'S256' || !challenge || !state
+            || !/^http:\/\/127\.0\.0\.1:\d+\/callback$/.test(redirect_uri))
+        {
+            return [400, ''];
+        }
+        const login = query.get('prompt') !== 'login' && fake.browser_session ? fake.browser_session : fake.signs_in;
+        const code = `code-${next++}`;
+        codes.set(code, {login, redirect_uri, challenge});
+        return [302, `${redirect_uri}?${new URLSearchParams({code, state})}`];
+    };
+
+    const answer_code = (form: URLSearchParams): [number, unknown]=>{
+        const code = form.get('code') ?? '';
+        const grant = codes.get(code);
+        const verifier = form.get('code_verifier') ?? '';
+        if (!grant || form.get('client_id') !== 'Reply.Cli' || form.get('redirect_uri') !== grant.redirect_uri
+            || crypto.createHash('sha256').update(verifier).digest('base64url') !== grant.challenge)
+        {
+            return [400, {error: 'invalid_grant'}];
+        }
+        codes.delete(code);
+        const n = next++;
+        fake.logins.set(`at-${n}`, grant.login);
+        fake.refresh_tokens.add(`rt-${n}`);
         return [200, {access_token: `at-${n}`, refresh_token: `rt-${n}`, expires_in: 3600, token_type: 'Bearer'}];
     };
 
@@ -96,7 +173,25 @@ const start_fake_reply = async(): Promise<Fake_reply>=>{
 
     const server = http.createServer(async(req, res)=>{
         const body = await read_body(req);
-        fake.seen.push({path: req.url ?? '', user_agent: req.headers['user-agent'], body});
+        const team_header = req.headers['x-team-id'];
+        fake.seen.push({
+            path: req.url ?? '', user_agent: req.headers['user-agent'],
+            ...(typeof team_header === 'string' ? {team_id: team_header} : {}), body,
+        });
+        if (req.method === 'GET' && req.url?.startsWith('/connect/authorize?'))
+        {
+            const [status, location] = answer_authorize(new URL(req.url, 'http://127.0.0.1').searchParams);
+            res.writeHead(status, location ? {Location: location} : {});
+            res.end();
+            return;
+        }
+        if (req.method === 'POST' && req.url === '/connect/token'
+            && new URLSearchParams(body).get('grant_type') === 'authorization_code')
+        {
+            const [status, answer] = answer_code(new URLSearchParams(body));
+            send_json(res, status, answer);
+            return;
+        }
         if (req.method === 'POST' && req.url === '/connect/token')
         {
             fake.refreshes += 1;
@@ -140,12 +235,47 @@ const start_fake_reply = async(): Promise<Fake_reply>=>{
         if (req.method === 'GET' && req.url === '/v3/whoami')
         {
             const token = (req.headers.authorization ?? '').replace(/^Bearer /, '');
+            const login = fake.logins.get(token);
+            if (login)
+            {
+                const team = team_of(login, team_header);
+                if (Array.isArray(team))
+                {
+                    send_json(res, ...team);
+                    return;
+                }
+                send_json(res, 200, {userId: login.user_id, username: login.username, teamId: team});
+                return;
+            }
             if (!fake.access_tokens.has(token))
             {
                 send_json(res, 401, {title: 'Unauthorized'});
                 return;
             }
             send_json(res, 200, {userId: 7, username: 'ann@example.com', teamId: 3});
+            return;
+        }
+        if (req.method === 'GET' && req.url === '/v3/whoami/team-users')
+        {
+            fake.on_team_users?.();
+            const login = fake.logins.get((req.headers.authorization ?? '').replace(/^Bearer /, ''));
+            if (!login)
+            {
+                send_json(res, 401, {title: 'Unauthorized'});
+                return;
+            }
+            if (fake.team_users_refusal)
+            {
+                send_json(res, ...fake.team_users_refusal);
+                return;
+            }
+            const team = team_of(login, team_header);
+            if (Array.isArray(team))
+            {
+                send_json(res, ...team);
+                return;
+            }
+            send_json(res, 200, team_options(login).map(t=>({...t, userId: login.user_id})));
             return;
         }
         send_json(res, 404, {title: 'Not found'});
@@ -169,18 +299,55 @@ const closed_url = async(): Promise<string>=>{
 
 type Run = {code: number | null; stdout: string; stderr: string};
 
-const run_cli = (args: string[], env: NodeJS.ProcessEnv, on_spawn?: () => void): Promise<Run>=>new Promise(resolve=>{
-    const child = spawn(process.execPath, [CLI, ...args], {env, stdio: ['ignore', 'pipe', 'pipe']});
-    if (on_spawn)
+type Run_opts = {
+    on_spawn?: () => void;
+    on_stderr?: (so_far: string) => void;   // after each chunk, with everything written so far
+    input?: string;                          // stdin's content; without it, stdin is empty
+};
+
+const run_cli = (args: string[], env: NodeJS.ProcessEnv, opts: Run_opts = {}): Promise<Run>=>new Promise(resolve=>{
+    const child = spawn(process.execPath, [CLI, ...args], {env, stdio: ['pipe', 'pipe', 'pipe']});
+    if (opts.on_spawn)
     {
-        child.on('spawn', on_spawn);
+        child.on('spawn', opts.on_spawn);
     }
+    child.stdin.end(opts.input);
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', chunk=>{ stdout += chunk; });
-    child.stderr.on('data', chunk=>{ stderr += chunk; });
+    child.stderr.on('data', chunk=>{
+        stderr += chunk;
+        opts.on_stderr?.(stderr);
+    });
     child.on('close', code=>resolve({code, stdout, stderr}));
 });
+
+const AUTHORIZE_LINK = /^\s+(http:\/\/127\.0\.0\.1:\d+\/connect\/authorize\?\S+)$/m;
+
+// stderr without its colours, which CI and Windows turn on.
+const plain = (text: string): string=>text.replace(/\x1b\[[0-9;]*m/g, '');
+
+// One page load with no keep-alive, so the CLI's loopback isn't held open after its answer.
+const browse = (url: string): Promise<string | undefined>=>new Promise(resolve=>{
+    http.get(url, {agent: false}, res=>{
+        res.resume();
+        res.on('end', ()=>resolve(res.headers.location));
+    }).on('error', ()=>resolve(undefined));
+});
+
+// A browser sign-in with the test as the browser: it opens the link the CLI prints and follows
+// the sign-in server's redirect back to the CLI's loopback.
+const login_in_browser = (args: string[], env: NodeJS.ProcessEnv): Promise<Run>=>{
+    let opened = false;
+    return run_cli(args, env, {on_stderr: so_far=>{
+        const link = AUTHORIZE_LINK.exec(plain(so_far))?.[1];
+        if (link && !opened)
+        {
+            opened = true;
+            void browse(link).then(back=>back && browse(back));
+        }
+    }});
+};
 
 const until = async(done: () => boolean, ms = 10_000): Promise<void>=>{
     const end = Date.now() + ms;
@@ -203,6 +370,25 @@ const isolated_env = (dir: string, extra: NodeJS.ProcessEnv = {}): NodeJS.Proces
         HOME: dir, USERPROFILE: dir, APPDATA: dir, XDG_CONFIG_HOME: dir,
     }, extra);
 };
+
+// The isolated env with no browser opener on PATH, so no real browser starts: the CLI's attempt
+// to open one fails quietly, and the test is the browser.
+const browser_env = (dir: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv=>{
+    const no_bin = path.join(dir, 'no-bin');
+    fs.mkdirSync(no_bin, {recursive: true});
+    const env = Object.fromEntries(Object.entries(isolated_env(dir, extra)).filter(([name])=>name.toUpperCase() !== 'PATH'));
+    return {...env, PATH: no_bin};
+};
+
+const configure = (dir: string, profiles: Record<string, unknown>): void=>{
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({profiles}));
+};
+
+const profiles_of = (dir: string): unknown=>JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')).profiles;
+
+// What a sign-in said on stderr, besides the lines that hand the link to the browser.
+const said = (r: Run): string[]=>plain(r.stderr).split('\n').filter(line=>line.trim() !== ''
+    && !line.startsWith('Opening your browser') && !line.startsWith('If it doesn\'t open') && !AUTHORIZE_LINK.test(line));
 
 const oauth_record = (expires_at: number)=>({type: 'oauth', access_token: 'at-0', refresh_token: 'rt-0', expires_at});
 
@@ -270,7 +456,7 @@ describe('reply processes against one sign-in', ()=>{
 
         const whoami = run_cli(['auth', 'whoami', '--json'], env);
         await until(()=>fake.refreshes === 1);
-        const logout = await run_cli(['auth', 'logout', '--json'], env, ()=>setTimeout(fake.release, HOLD_MS));
+        const logout = await run_cli(['auth', 'logout', '--json'], env, {on_spawn: ()=>setTimeout(fake.release, HOLD_MS)});
         const refreshed = await whoami;
 
         expect([refreshed.code, logout.code], refreshed.stderr + logout.stderr).toEqual([0, 0]);
@@ -371,5 +557,174 @@ describe('reply processes against one sign-in', ()=>{
         expect(stored(dir)).toBeUndefined();
         expect(fake.seen.map(s=>s.path)).toEqual(['/connect/revocation']);
         expect(fake.seen[0].body).not.toMatch(/stored-key|env-key|flag-key/);
+    }, 30_000);
+});
+
+describe('reply auth login against the sign-in server', ()=>{
+    let dir: string;
+    let fake: Fake_reply;
+
+    beforeEach(async()=>{
+        expect(fs.existsSync(CLI), `${CLI} is missing: run \`npm run build\` first`).toBe(true);
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reply-login-'));
+        fake = await start_fake_reply();
+    });
+
+    afterEach(async()=>{
+        await fake.close();
+        fs.rmSync(dir, {recursive: true, force: true});
+    });
+
+    // Breaks if the sign-in link stops asking for the sign-in server's form (prompt=login): a browser
+    // still signed in there as one login then signs a profile meant for another in as the first,
+    // without showing anything.
+    it('a browser sign-in asks who signs in, though the browser is still signed in as someone else', async()=>{
+        configure(dir, {[PROFILE]: {authority: fake.url, api_base: fake.url}});
+        fake.browser_session = ANN;
+        fake.signs_in = BOB;
+
+        const login = await login_in_browser(['auth', 'login', '--json'], browser_env(dir));
+
+        expect(login.code, login.stderr).toBe(0);
+        const asked = fake.seen.filter(s=>s.path.startsWith('/connect/authorize?'));
+        expect(asked).not.toHaveLength(0);
+        expect(asked.map(s=>new URL(s.path, fake.url).searchParams.get('prompt'))).toEqual(asked.map(()=>'login'));
+        expect(JSON.parse(login.stdout)).toEqual({
+            logged_in: true, method: 'oauth', profile: PROFILE, user: {id: 8, username: 'bob@example.com', team_id: 21894},
+        });
+        expect(fake.logins.get((stored(dir) as {access_token: string}).access_token)).toBe(BOB);
+        expect(login.stdout + login.stderr).not.toMatch(/[ar]t-\d/);
+    }, 30_000);
+
+    const backend = ()=>({authority: fake.url, api_base: fake.url});
+    const stored_login = (): Login | undefined=>fake.logins.get((stored(dir) as {access_token: string}).access_token);
+
+    // Breaks if a new sign-in keeps a team pin its login is not in: every request of the profile is
+    // then refused (TEAM_NOT_ACCESSIBLE) until someone clears the pin by hand. Breaks too if the clear
+    // takes anything else of the profile with it, goes unsaid, or prints a token or a key, for a
+    // browser sign-in or for an API key stored with --with-token.
+    it('a sign-in whose login is not in the profile\'s pinned team clears the pin, and says so', async()=>{
+        configure(dir, {[PROFILE]: {...backend(), team_id: 21893}});
+        const browser = await login_in_browser(['auth', 'login', '--json'], browser_env(dir));
+
+        expect(browser.code, browser.stderr).toBe(0);
+        expect(profiles_of(dir)).toEqual({[PROFILE]: backend()});
+        expect(JSON.parse(browser.stdout)).toEqual({
+            logged_in: true, method: 'oauth', profile: PROFILE,
+            user: {id: 8, username: 'bob@example.com', team_id: 21894}, cleared_team_id: 21893,
+        });
+        expect(said(browser)).toEqual([expect.stringContaining('21893')]);
+        expect(stored_login()).toBe(BOB);
+
+        configure(dir, {[PROFILE]: {...backend(), team_id: 21893}});
+        fake.logins.set('key-bob', {...BOB, api_key: true});
+        const with_token = await run_cli(['auth', 'login', '--with-token', '--json'], isolated_env(dir), {input: 'key-bob\n'});
+
+        expect(with_token.code, with_token.stderr).toBe(0);
+        expect(profiles_of(dir)).toEqual({[PROFILE]: backend()});
+        expect(JSON.parse(with_token.stdout)).toEqual({
+            logged_in: true, method: 'api_key', profile: PROFILE,
+            user: {id: 8, username: 'bob@example.com', team_id: 21894}, cleared_team_id: 21893,
+        });
+        expect(said(with_token)).toEqual([expect.stringContaining('21893')]);
+        expect(stored(dir)).toMatchObject({type: 'api_key', key: 'key-bob'});
+
+        for (const r of [browser, with_token])
+        {
+            expect(r.stdout + r.stderr).not.toMatch(/[ar]t-\d|key-bob/);
+        }
+    }, 30_000);
+
+    // Breaks if a pin the new login is in is cleared or remarked on: every sign-in would undo, or
+    // question, a team someone chose.
+    it('a pinned team the new login is in stays, and nothing is said of it', async()=>{
+        configure(dir, {[PROFILE]: {...backend(), team_id: 21895}});
+        fake.signs_in = {...BOB, teams: [21894, 21895]};
+
+        const login = await login_in_browser(['auth', 'login', '--json'], browser_env(dir));
+
+        expect(login.code, login.stderr).toBe(0);
+        expect(profiles_of(dir)).toEqual({[PROFILE]: {...backend(), team_id: 21895}});
+        expect(JSON.parse(login.stdout)).toEqual({
+            logged_in: true, method: 'oauth', profile: PROFILE, user: {id: 8, username: 'bob@example.com', team_id: 21895},
+        });
+        expect(said(login)).toEqual([]);
+    }, 30_000);
+
+    // Breaks if a sign-in clears or sends another profile's pin: a pin belongs to the profile it was
+    // set on, and `default`'s is no exception.
+    it('a sign-in leaves another profile\'s pin alone, and does not send it', async()=>{
+        configure(dir, {default: {team_id: 21893}, [PROFILE]: backend()});
+
+        const login = await login_in_browser(['auth', 'login', '--json'], browser_env(dir));
+
+        expect(login.code, login.stderr).toBe(0);
+        expect(profiles_of(dir)).toEqual({default: {team_id: 21893}, [PROFILE]: backend()});
+        expect(JSON.parse(login.stdout)).toEqual({
+            logged_in: true, method: 'oauth', profile: PROFILE, user: {id: 8, username: 'bob@example.com', team_id: 21894},
+        });
+        expect(said(login)).toEqual([]);
+        const api_requests = fake.seen.filter(s=>s.path.startsWith('/v3/'));
+        expect(api_requests).not.toHaveLength(0);
+        expect(api_requests.map(s=>s.team_id)).toEqual(api_requests.map(()=>undefined));
+    }, 30_000);
+
+    // Breaks if a sign-in is lost, or its pin cleared, because the teams could not be read: the
+    // sign-in is stored before the read, and a pin nobody could judge stays. Breaks too if that goes
+    // unsaid, or if the line gives a detail in place of the reason.
+    it('a sign-in whose teams cannot be read keeps the sign-in and the pin, and says the pin was not checked', async()=>{
+        configure(dir, {[PROFILE]: {...backend(), team_id: 21893}});
+        fake.team_users_refusal = [403, {code: 'forbidden', title: 'Forbidden'}];
+
+        const login = await login_in_browser(['auth', 'login', '--json'], browser_env(dir));
+
+        expect(login.code, login.stderr).toBe(0);
+        expect(stored_login()).toBe(BOB);
+        expect(profiles_of(dir)).toEqual({[PROFILE]: {...backend(), team_id: 21893}});
+        expect(JSON.parse(login.stdout)).toEqual({logged_in: true, method: 'oauth', profile: PROFILE});
+        expect(said(login).filter(line=>line.includes('21893'))).toEqual([`⚠ Could not check team 21893, pinned on profile `
+            + `'${PROFILE}', against this sign-in's teams (Could not list your teams: HTTP 403: forbidden), so the pin is kept.`]);
+    }, 30_000);
+
+    // Breaks if a team given to the login itself, by --team-id or REPLY_TEAM_ID, is taken for the
+    // profile's pin: it is never stored, so it is neither cleared nor written, and the pin checked is
+    // still the stored one.
+    it('a team given to the login itself is not the profile\'s pin, and is neither cleared nor stored', async()=>{
+        const given: Array<[string[], NodeJS.ProcessEnv]> = [[['--team-id', '999'], {}], [[], {REPLY_TEAM_ID: '999'}]];
+        for (const [args, extra] of given)
+        {
+            configure(dir, {[PROFILE]: {...backend(), team_id: 21894}});
+
+            const login = await login_in_browser(['auth', 'login', '--json', ...args], browser_env(dir, extra));
+
+            expect(login.code, login.stderr).toBe(0);
+            expect(profiles_of(dir)).toEqual({[PROFILE]: {...backend(), team_id: 21894}});
+            expect(JSON.parse(login.stdout)).not.toHaveProperty('cleared_team_id');
+            expect(said(login).filter(line=>/999|21894/.test(line))).toEqual([]);
+        }
+    }, 30_000);
+
+    // Breaks if the check clears a pin after another sign-in replaced the one whose teams it read:
+    // the pin would be judged by credentials no longer stored. The record is read again, under the
+    // credentials lock, before anything is cleared. Breaks too if the line says the pin could not be
+    // checked: the teams were read, and the pin was not one of them.
+    it('a pin is left alone when the stored sign-in changes while its teams are read', async()=>{
+        configure(dir, {[PROFILE]: {...backend(), team_id: 21893}});
+        fake.on_team_users = ()=>{
+            // What a sign-in as ann, stored meanwhile by another process, leaves.
+            fake.logins.set('at-ann', ANN);
+            fs.writeFileSync(path.join(dir, 'credentials.json'), JSON.stringify({
+                [PROFILE]: {type: 'oauth', access_token: 'at-ann', refresh_token: 'rt-ann', expires_at: Date.now() + 3_600_000},
+            }));
+        };
+
+        const login = await login_in_browser(['auth', 'login', '--json'], browser_env(dir));
+
+        expect(login.code, login.stderr).toBe(0);
+        expect(profiles_of(dir)).toEqual({[PROFILE]: {...backend(), team_id: 21893}});
+        expect(JSON.parse(login.stdout)).not.toHaveProperty('cleared_team_id');
+        expect(said(login).filter(line=>line.includes('21893'))).toEqual([`⚠ Team 21893, pinned on profile '${PROFILE}', `
+            + 'is not in this sign-in\'s teams, but was not cleared (the stored sign-in or the pin changed meanwhile).']);
+        expect(fs.existsSync(path.join(dir, 'credentials.json.lock'))).toBe(false);
     }, 30_000);
 });

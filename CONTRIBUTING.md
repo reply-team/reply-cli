@@ -24,8 +24,8 @@ server. `fetch` is stubbed, and the OAuth loopback flow is exercised against a
 local `127.0.0.1` listener with an injected browser stub. Some tests run built
 CLI processes (`dist/`) against a fake identity server on `127.0.0.1` (two
 refreshing one sign-in together, a logout during a refresh, a logout the server
-refuses), so run `npm run build` before `npm test`. CI runs the build and tests
-on Linux and Windows.
+refuses, a browser sign-in with the test as the browser), so run `npm run build`
+before `npm test`. CI runs the build and tests on Linux and Windows.
 
 `npm run smoke:hosts` is a separate check that runs `reply skills install`
 entirely inside a throwaway `HOME`/`USERPROFILE` sandbox, and proves your real
@@ -48,6 +48,37 @@ exercise for real.
   `{"error":{"status":…,"code":…,"title":…,"detail":…,"hint":…}}`.
 - Exit codes: `0` success, `1` API or runtime failure, `2` usage error.
 - Secrets are never printed; token and key fields are redacted in all output.
+
+## Signing in
+
+`reply auth login` runs the OAuth authorization-code flow with PKCE (RFC 7636)
+through the browser and a loopback listener on `127.0.0.1` (RFC 8252). The
+authorize request always carries `prompt=login`, so the identity server shows its
+sign-in form even while the browser still holds a session there; without it, a
+profile meant for a second login would be signed in silently as whoever last
+signed in from that browser.
+
+Once the new credentials are stored, a login, by browser or `--with-token`, checks
+the profile's own team pin (its `team_id` in `config.json`; a pin is never
+inherited from another profile) against the teams those credentials can act in,
+read as `reply team list` reads them, with the pin sent as `X-TEAM-ID` (for a
+browser sign-in, Reply refuses a team the login isn't in with `TEAM_NOT_ACCESSIBLE`
+and lists every team it is in; a user or team API key acts as its own user whatever
+the header says, while an organization key reads it). A pin that isn't one of them
+is cleared as `reply profile unset <profile> team-id` clears it, one stderr line
+names it, and `--json` adds `cleared_team_id`. With no pin, a login in one team works
+in it, and a login in several is asked to choose (`TEAM_REQUIRED`). The credentials
+are stored first, so a good login survives a failed read: a read that is refused,
+fails, or gets no answer within 20 s keeps the pin and says so on stderr. A team given
+to the login with `--team-id` or `REPLY_TEAM_ID` is sent with the read but is never
+stored, so it is never cleared.
+
+The teams are read without holding `credentials.json.lock` (below). The clear takes
+it, reads the record again, and clears the pin only while the record is still this
+login's and the pin still the one judged, in the same read and rewrite of
+`config.json` (`profile set` and `team use` write that file without the lock). So a
+sign-in another process stored meanwhile is never judged by this login's teams.
+Nothing is sent while the lock is held, so the time budget below is unchanged.
 
 ## Credentials on disk
 

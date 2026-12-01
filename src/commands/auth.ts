@@ -7,7 +7,9 @@ import {resolve_credential} from '../auth/resolve';
 import {resolve_request_identity} from '../auth/request-identity';
 import {run_login, revoke_refresh_token} from '../auth/oauth-flow';
 import {describe_status} from '../auth/status';
+import {check_team_pin, type Pin_check} from '../auth/team-pin';
 import {TOKEN_TIMEOUT_MS} from '../auth/token';
+import {HEADER_TEAM_ID} from '../api/headers';
 import {UsageError} from '../utils/errors';
 import {success, info, warn, print, pc, type Print_opts} from '../utils/output';
 import type {Api_key_record, Credential_record, Principal} from '../credentials/types';
@@ -128,6 +130,40 @@ const read_token_from_stdin = async(): Promise<string>=>{
     return Buffer.concat(chunks).toString('utf8').trim();
 };
 
+// One stderr line for a pin the sign-in cleared, could not check, or could not clear; none for a pin
+// it kept.
+const say_pin = (pin: Pin_check, profile: string): void=>{
+    if (pin.state === 'cleared')
+    {
+        warn(`Cleared team ${pin.team_id} from profile '${profile}': this sign-in is not in that team.`);
+    }
+    else if (pin.state === 'unchecked')
+    {
+        warn(`Could not check team ${pin.team_id}, pinned on profile '${profile}', against this sign-in's teams `
+            + `(${pin.reason}), so the pin is kept.`);
+    }
+    else if (pin.state === 'not_cleared')
+    {
+        warn(`Team ${pin.team_id}, pinned on profile '${profile}', is not in this sign-in's teams, but was not cleared `
+            + `(${pin.reason}).`);
+    }
+};
+
+const pin_result = (pin: Pin_check): {cleared_team_id?: number}=>
+    pin.state === 'cleared' ? {cleared_team_id: pin.team_id} : {};
+
+// A pin just cleared isn't sent again. It was sent only when neither --team-id nor REPLY_TEAM_ID
+// named a team.
+const without_cleared_pin = (headers: Record<string, string>, g: Global_opts, pin: Pin_check): Record<string, string>=>{
+    if (pin.state !== 'cleared' || g.teamId?.trim() || get_env('TEAM_ID')?.trim())
+    {
+        return headers;
+    }
+    const rest = {...headers};
+    delete rest[HEADER_TEAM_ID];
+    return rest;
+};
+
 const handle_login = async(
     ctx: Cli_context, g: Global_opts, login: typeof run_login = run_login,
 ): Promise<void>=>{
@@ -135,16 +171,23 @@ const handle_login = async(
     const identity = resolve_identity(g, ctx, 'oauth');
     identity.warnings.forEach(w=>warn(w));
     const record = await login({authority: ctx.authority});
-    // Persist first — a good login must survive a transient /whoami failure
+    // Persist first — a good login must survive a transient /whoami failure or a failed teams read
     // (else the user pays another browser round-trip).
     await ctx.store.set(ctx.key, record);
-    const user = await enrich_identity(ctx, record.access_token, identity.headers, record);
+    const pin = await check_team_pin({
+        ctx, token: record.access_token, headers: identity.headers,
+        still_stored: r=>r.type === 'oauth' && r.access_token === record.access_token,
+    });
+    const user = await enrich_identity(ctx, record.access_token, without_cleared_pin(identity.headers, g, pin), record);
     if (wants_json(g))
     {
-        print({logged_in: true, method: 'oauth', profile: ctx.profile, user}, print_opts(g));
-        return;
+        print({logged_in: true, method: 'oauth', profile: ctx.profile, user, ...pin_result(pin)}, print_opts(g));
     }
-    success(`Logged in${user ? ` as ${principal_label(user)}` : ''}${profile_note(ctx.profile)}.`);
+    else
+    {
+        success(`Logged in${user ? ` as ${principal_label(user)}` : ''}${profile_note(ctx.profile)}.`);
+    }
+    say_pin(pin, ctx.profile);
 };
 
 const handle_login_token = async(
@@ -164,12 +207,19 @@ const handle_login_token = async(
     const user = normalize_principal(raw);
     const record: Api_key_record = {type: 'api_key', key, user};
     await ctx.store.set(ctx.key, record);
+    const pin = await check_team_pin({
+        ctx, token: key, headers: identity.headers,
+        still_stored: r=>r.type === 'api_key' && r.key === key,
+    });
     if (wants_json(g))
     {
-        print({logged_in: true, method: 'api_key', profile: ctx.profile, user}, print_opts(g));
-        return;
+        print({logged_in: true, method: 'api_key', profile: ctx.profile, user, ...pin_result(pin)}, print_opts(g));
     }
-    success(`Stored API key for ${principal_label(user)}${profile_note(ctx.profile)}.`);
+    else
+    {
+        success(`Stored API key for ${principal_label(user)}${profile_note(ctx.profile)}.`);
+    }
+    say_pin(pin, ctx.profile);
 };
 
 // A logout's revocation, or 'replaced' when the record changed under the logout while it was out.
