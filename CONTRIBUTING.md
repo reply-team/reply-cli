@@ -63,14 +63,15 @@ the profile's own team pin (its `team_id` in `config.json`; a pin is never
 inherited from another profile) against the teams those credentials can act in,
 read as `reply team list` reads them, with the pin sent as `X-TEAM-ID` (for a
 browser sign-in, Reply refuses a team the login isn't in with `TEAM_NOT_ACCESSIBLE`
-and lists every team it is in; an API key acts as its own user whatever the header
-says). A pin that isn't one of them is cleared as `reply profile unset <profile>
-team-id` clears it, one stderr line names it, and `--json` adds `cleared_team_id`.
-With no pin, a login in one team works in it, and a login in several is asked to
-choose (`TEAM_REQUIRED`). The credentials are stored first, so a good login survives
-a failed read: a read that is refused, fails, or gets no answer within 20 s keeps the
-pin and says so on stderr. A team given to the login with `--team-id` or
-`REPLY_TEAM_ID` is sent with the read but is never stored, so it is never cleared.
+and lists every team it is in; a user or team API key acts as its own user whatever
+the header says, while an organization key reads it). A pin that isn't one of them
+is cleared as `reply profile unset <profile> team-id` clears it, one stderr line
+names it, and `--json` adds `cleared_team_id`. With no pin, a login in one team works
+in it, and a login in several is asked to choose (`TEAM_REQUIRED`). The credentials
+are stored first, so a good login survives a failed read: a read that is refused,
+fails, or gets no answer within 20 s keeps the pin and says so on stderr. A team given
+to the login with `--team-id` or `REPLY_TEAM_ID` is sent with the read but is never
+stored, so it is never cleared.
 
 The teams are read without holding `credentials.json.lock` (below). The clear takes
 it, reads the record again, and clears the pin only while the record is still this
