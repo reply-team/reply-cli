@@ -130,7 +130,8 @@ const read_token_from_stdin = async(): Promise<string>=>{
     return Buffer.concat(chunks).toString('utf8').trim();
 };
 
-// One stderr line for a pin the sign-in cleared or could not check; none for a pin it kept.
+// One stderr line for a pin the sign-in cleared, could not check, or could not clear; none for a pin
+// it kept.
 const say_pin = (pin: Pin_check, profile: string): void=>{
     if (pin.state === 'cleared')
     {
@@ -140,6 +141,11 @@ const say_pin = (pin: Pin_check, profile: string): void=>{
     {
         warn(`Could not check team ${pin.team_id}, pinned on profile '${profile}', against this sign-in's teams `
             + `(${pin.reason}), so the pin is kept.`);
+    }
+    else if (pin.state === 'not_cleared')
+    {
+        warn(`Team ${pin.team_id}, pinned on profile '${profile}', is not in this sign-in's teams, but was not cleared `
+            + `(${pin.reason}).`);
     }
 };
 

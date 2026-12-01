@@ -8,6 +8,7 @@ vi.stubGlobal('fetch', mock_fetch);
 
 import {handle_login, handle_login_token, handle_whoami} from '../../commands/auth';
 import {check_team_pin} from '../../auth/team-pin';
+import {Lock_timeout_error} from '../../credentials/lock';
 import type {Cli_context} from '../../context';
 import type {CredentialStore, Oauth_record, Credential_record} from '../../credentials/types';
 import {Api_error} from '../../utils/errors';
@@ -85,12 +86,13 @@ describe('handle_whoami — ephemeral credentials are never written to disk', ()
     });
 });
 
-describe('check_team_pin — a teams read that never answers', ()=>{
+describe('check_team_pin — a pin it could not judge or could not clear', ()=>{
     beforeEach(()=>{ vi.clearAllMocks(); });
 
     // Breaks if the teams read has no time limit: a sign-in, already stored, would then wait forever
-    // on an API that takes the request and never answers.
-    it('gives up after its time limit, keeping the pin and saying why', async()=>{
+    // on an API that takes the request and never answers. Breaks too if a lock wait that runs out
+    // clears the pin, or is said as a pin not checked, or by the lock file's path in place of why.
+    it('gives up after its time limit, keeping the pin and saying why; a lock wait that runs out keeps it too', async()=>{
         const server = http.createServer(()=>{ /* takes the request and never answers */ });
         await new Promise<void>(resolve=>server.listen(0, '127.0.0.1', resolve));
         const {port} = server.address() as AddressInfo;
@@ -103,6 +105,26 @@ describe('check_team_pin — a teams read that never answers', ()=>{
             mock_fetch.mockReset();
             server.closeAllConnections();
             await new Promise<void>(resolve=>server.close(()=>resolve()));
+        }
+
+        // The teams are read, the pin is not one of them, and the clear waits out another process's lock.
+        mock_fetch.mockImplementation(async()=>new Response(JSON.stringify({
+            code: 'TEAM_NOT_ACCESSIBLE', title: 'The requested team is not one you can act in', teams: [{teamId: 21894, teamName: 'Sales'}],
+        }), {status: 403, headers: {'Content-Type': 'application/json'}}));
+        const store = {...make_store(), with_lock: async()=>{
+            throw new Lock_timeout_error('/home/ann/.config/reply/credentials.json.lock');
+        }};
+        const stderr = vi.spyOn(console, 'error').mockImplementation(()=>{});
+        try {
+            await handle_login({...make_ctx(store), team_id: 21893}, {}, fake_login);
+            const lines = stderr.mock.calls.map(call=>String(call[0]).replace(/\x1b\[[0-9;]*m/g, ''));
+            expect(lines.filter(line=>line.includes('21893'))).toEqual(['⚠ Team 21893, pinned on profile \'default\', is not in '
+                + 'this sign-in\'s teams, but was not cleared (Another reply process kept the credential store locked: '
+                + '/home/ann/.config/reply/credentials.json.lock).']);
+            expect(store.saved['default']).toMatchObject({type: 'oauth', access_token: 'AT'});
+        } finally {
+            stderr.mockRestore();
+            mock_fetch.mockReset();
         }
     });
 });

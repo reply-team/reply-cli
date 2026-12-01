@@ -671,7 +671,7 @@ describe('reply auth login against the sign-in server', ()=>{
 
     // Breaks if a sign-in is lost, or its pin cleared, because the teams could not be read: the
     // sign-in is stored before the read, and a pin nobody could judge stays. Breaks too if that goes
-    // unsaid.
+    // unsaid, or if the line gives a detail in place of the reason.
     it('a sign-in whose teams cannot be read keeps the sign-in and the pin, and says the pin was not checked', async()=>{
         configure(dir, {[PROFILE]: {...backend(), team_id: 21893}});
         fake.team_users_refusal = [403, {code: 'forbidden', title: 'Forbidden'}];
@@ -682,7 +682,8 @@ describe('reply auth login against the sign-in server', ()=>{
         expect(stored_login()).toBe(BOB);
         expect(profiles_of(dir)).toEqual({[PROFILE]: {...backend(), team_id: 21893}});
         expect(JSON.parse(login.stdout)).toEqual({logged_in: true, method: 'oauth', profile: PROFILE});
-        expect(said(login).filter(line=>line.includes('21893'))).toEqual([expect.stringContaining('HTTP 403')]);
+        expect(said(login).filter(line=>line.includes('21893'))).toEqual([`⚠ Could not check team 21893, pinned on profile `
+            + `'${PROFILE}', against this sign-in's teams (Could not list your teams: HTTP 403: forbidden), so the pin is kept.`]);
     }, 30_000);
 
     // Breaks if a team given to the login itself, by --team-id or REPLY_TEAM_ID, is taken for the
@@ -705,7 +706,8 @@ describe('reply auth login against the sign-in server', ()=>{
 
     // Breaks if the check clears a pin after another sign-in replaced the one whose teams it read:
     // the pin would be judged by credentials no longer stored. The record is read again, under the
-    // credentials lock, before anything is cleared.
+    // credentials lock, before anything is cleared. Breaks too if the line says the pin could not be
+    // checked: the teams were read, and the pin was not one of them.
     it('a pin is left alone when the stored sign-in changes while its teams are read', async()=>{
         configure(dir, {[PROFILE]: {...backend(), team_id: 21893}});
         fake.on_team_users = ()=>{
@@ -721,7 +723,8 @@ describe('reply auth login against the sign-in server', ()=>{
         expect(login.code, login.stderr).toBe(0);
         expect(profiles_of(dir)).toEqual({[PROFILE]: {...backend(), team_id: 21893}});
         expect(JSON.parse(login.stdout)).not.toHaveProperty('cleared_team_id');
-        expect(said(login).filter(line=>line.includes('21893'))).toEqual([expect.stringContaining('changed')]);
+        expect(said(login).filter(line=>line.includes('21893'))).toEqual([`⚠ Team 21893, pinned on profile '${PROFILE}', `
+            + 'is not in this sign-in\'s teams, but was not cleared (the stored sign-in or the pin changed meanwhile).']);
         expect(fs.existsSync(path.join(dir, 'credentials.json.lock'))).toBe(false);
     }, 30_000);
 });

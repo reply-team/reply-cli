@@ -8,13 +8,15 @@ import type {Credential_record} from '../credentials/types';
 type Pin_check =
     | {state: 'none'}
     | {state: 'kept' | 'cleared'; team_id: number}
-    | {state: 'unchecked'; team_id: number; reason: string};
+    | {state: 'unchecked' | 'not_cleared'; team_id: number; reason: string};
 
 const TEAMS_TIMEOUT_MS = TOKEN_TIMEOUT_MS;
 
+// The error's own words, then its detail (a status and code, or a file) where it has one.
 const reason_of = (e: unknown): string=>{
-    const err = e as {detail?: unknown; message?: unknown} | undefined;
-    return typeof err?.detail === 'string' && err.detail ? err.detail : String(err?.message ?? e);
+    const err = e as {title?: unknown; detail?: unknown; message?: unknown} | undefined;
+    const words = String(err?.title ?? err?.message ?? e).replace(/\.$/, '');
+    return typeof err?.detail === 'string' && err.detail ? `${words}: ${err.detail}` : words;
 };
 
 // Run after a sign-in is stored: clears the profile's own team pin when it isn't one of the new
@@ -59,11 +61,11 @@ const check_team_pin = async(p: {
         });
         return cleared
             ? {state: 'cleared', team_id}
-            : {state: 'unchecked', team_id, reason: 'the stored sign-in or the pin changed meanwhile'};
+            : {state: 'not_cleared', team_id, reason: 'the stored sign-in or the pin changed meanwhile'};
     } catch (e) {
-        return {state: 'unchecked', team_id, reason: reason_of(e)};
+        return {state: 'not_cleared', team_id, reason: reason_of(e)};
     }
 };
 
-export {check_team_pin, TEAMS_TIMEOUT_MS};
+export {check_team_pin};
 export type {Pin_check};
