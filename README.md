@@ -668,6 +668,18 @@ string goes in the path. The request URL is literally `api_base + path`, and the
 profile stores the host **without** `/v3`, so the call's URL matches the docs. A
 `--body` switches the method to POST (it also accepts `@file` or `-` for stdin).
 
+`--file <path>` sends a file to an endpoint that takes an upload, as
+`multipart/form-data` with one part named `file`: the file's bytes as they are on
+disk, its name, and a content type from its extension (`image/png`, `image/jpeg`,
+`image/gif`, `image/webp`, `application/pdf`, `text/plain` for `.txt` and `.log`,
+`text/markdown` for `.md`, `application/json` for `.json` and `.har`,
+`application/x-ndjson` for `.jsonl`, `text/csv`, `application/zip`;
+`application/octet-stream` for any other). It is a POST too unless `--method`
+names another, and it is the whole body, so it can't go with `--body` or with
+`GET`. A file that is missing, can't be read or is a directory is a usage error
+(exit 2) before anything is sent; so is `-`, since a file is never read from
+stdin. The size limit is the endpoint's.
+
 ```sh
 reply api /v3/whoami                          # your identity + team
 reply api /v3/sequences                       # list sequences
@@ -675,20 +687,24 @@ reply api /v3/contacts --pretty               # list contacts, indented
 reply api /v3/sequences/12345                 # one sequence by id
 reply api /v3/contacts --body @contact.json   # create a contact (POST; body schema per the docs)
 echo '<json>' | reply api /v3/contacts --body -   # body from stdin
+reply api /v3/support/requests/CS-1234/attachments --file shot.png   # add a file to a support request
 reply api /v3/whoami --verbose                # full request/response on stderr
 ```
 
 It prints `{ "code": <status>, "data": <body> }` and exits non-zero on HTTP
 `>= 400`. On a team/user-resolution conflict it adds a short fix-it hint on
 stderr. Add `--verbose` for a full request/response trace on stderr with
-credentials redacted; stdout stays the plain JSON, so pipes keep working.
+credentials redacted; stdout stays the plain JSON, so pipes keep working. The
+trace shows an upload as its part, file name, content type and size, never its
+bytes.
 
 A write through `reply api` (POST, PUT, PATCH, DELETE) is never resent on a 5xx or on a
 connection that broke after sending. That last case exits 3: the write may have happened. `reply api`
 goes by the method alone, so this includes a POST that only reads, such as the `…/filter` calls; run
 it again yourself if it failed. A `429` is waited out only when `Retry-After` asks for 3 seconds or
 less; a longer one is printed as the `429` it is, and so is one whose body names a `reference` or a
-daily, weekly or active contacts limit.
+daily, weekly or active contacts limit. An upload is a write like any other, and when it is sent
+again (it never connected, or met a short `429`) the whole file goes again.
 
 ### Windows: Git Bash rewrites the path
 

@@ -170,6 +170,34 @@ describe('utils/client', ()=>{
             const {request_raw} = await import('../../utils/client');
             expect((await request_raw(BASE, 'tok', 'GET', '/x')).status).toBe(200);
         });
+        // Catches the work commands' calls changing on the wire: every one goes through here.
+        it('sends a JSON body as before: Authorization, Content-Type application/json and User-Agent, in that order', async()=>{
+            mock_fetch.mockResolvedValue(json_res({id: 1}, 201));
+            const {request_raw} = await import('../../utils/client');
+            const r = await request_raw(BASE, 'tok', 'POST', '/x', {a: 1}, {headers: {'X-TEAM-ID': '7'}});
+            const [, init] = mock_fetch.mock.calls[0];
+            expect(Object.keys(init.headers)).toEqual(['Authorization', 'Content-Type', 'User-Agent', 'X-TEAM-ID']);
+            expect(init.headers['Content-Type']).toBe('application/json');
+            expect(init.body).toBe('{"a":1}');
+            expect(r.request).toEqual({method: 'POST', url: `${BASE}/x`, headers: {...init.headers, Authorization: 'Bearer ••••••••'},
+                body: '{"a":1}'});
+        });
+        // Catches an upload sent with the JSON Content-Type, which hides the boundary fetch writes, and a trace that
+        // would carry the file's bytes.
+        it('sends an upload as a form with one part, leaves Content-Type to fetch, and keeps the part\'s description, not '
+            + 'its bytes, for the trace', async()=>{
+            mock_fetch.mockResolvedValue(json_res({id: 1}, 201));
+            const {request_raw} = await import('../../utils/client');
+            const bytes = new Uint8Array([0, 255, 13, 10]);
+            const r = await request_raw(BASE, 'tok', 'POST', '/x', undefined,
+                {upload: {part: 'file', file_name: 'a.bin', content_type: 'application/octet-stream', bytes}});
+            const [, init] = mock_fetch.mock.calls[0];
+            expect(Object.keys(init.headers)).toEqual(['Authorization', 'User-Agent']);
+            const part = (init.body as FormData).get('file') as File;
+            expect([part.name, part.type, new Uint8Array(await part.arrayBuffer())]).toEqual(['a.bin', 'application/octet-stream', bytes]);
+            expect(r.request.body).toBeUndefined();
+            expect(r.request.upload).toEqual({part: 'file', file_name: 'a.bin', content_type: 'application/octet-stream', size: 4});
+        });
         it('throws RuntimeError on network failure after retries', async()=>{
             instant_timers();
             mock_fetch.mockRejectedValue(new TypeError('fetch failed'));
@@ -238,6 +266,41 @@ describe('utils/client', ()=>{
             expect(err).toBeInstanceOf(RuntimeError);
             expect(err.code).toBe('network');
             expect(mock_fetch).toHaveBeenCalledTimes(4);
+        });
+
+        describe('an upload is a write whose body can be sent again', ()=>{
+            const BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+            const upload = {part: 'file', file_name: 'shot.png', content_type: 'image/png', bytes: BYTES};
+            const bytes_sent = (i: number)=>((mock_fetch.mock.calls[i][1].body as FormData).get('file') as File).arrayBuffer()
+                .then(b=>new Uint8Array(b));
+
+            // Catches an upload resent with a body already spent: the second attempt must carry the whole file.
+            it.each([
+                ['never connected', ()=>mock_fetch.mockRejectedValueOnce(net_error('ECONNREFUSED'))],
+                ['met a short 429', ()=>mock_fetch.mockResolvedValueOnce(err_res(429, '', {'Retry-After': '1'}))],
+            ])('one that %s is sent again whole', async(_name, first)=>{
+                instant_timers();
+                first();
+                mock_fetch.mockResolvedValueOnce(json_res({id: 1}, 201));
+                const {request_raw} = await import('../../utils/client');
+                expect((await request_raw(BASE, 'tok', 'POST', '/x', undefined, {upload})).status).toBe(201);
+                expect(mock_fetch).toHaveBeenCalledTimes(2);
+                expect(await bytes_sent(0)).toEqual(BYTES);
+                expect(await bytes_sent(1)).toEqual(BYTES);
+            });
+
+            it('one that got a 503 is not resent, and one whose answer was lost is an unknown outcome', async()=>{
+                instant_timers();
+                mock_fetch.mockResolvedValue(err_res(503));
+                const {request_raw} = await import('../../utils/client');
+                expect((await request_raw(BASE, 'tok', 'POST', '/x', undefined, {upload})).status).toBe(503);
+                expect(mock_fetch).toHaveBeenCalledTimes(1);
+                mock_fetch.mockReset();
+                mock_fetch.mockRejectedValue(net_error('ECONNRESET'));
+                const err = await request_raw(BASE, 'tok', 'POST', '/x', undefined, {upload}).catch(e=>e);
+                expect(err).toBeInstanceOf(Unknown_outcome_error);
+                expect(mock_fetch).toHaveBeenCalledTimes(1);
+            });
         });
 
         it('a POST marked as a read is retried on a 503', async()=>{

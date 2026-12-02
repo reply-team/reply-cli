@@ -6,7 +6,7 @@ description: >
   Use when executing any Reply.io operation from a shell, setting up authentication,
   or when another Reply skill needs commands executed.
 metadata:
-  version: 1.5.1
+  version: 1.6.0
   pack: reply-adapter
   category: execution
   maturity: reviewed
@@ -112,13 +112,18 @@ reply api /v3/sequences                       # list sequences
 reply api /v3/contacts --pretty               # indented output
 reply api /v3/contacts --body @contact.json   # a body switches the method to POST
 echo '<json>' | reply api /v3/contacts --body -    # body from stdin
+reply api /v3/support/requests/CS-1234/attachments --file shot.png   # upload a file (POST)
 reply api /v3/whoami --verbose                # full request/response trace on stderr, creds redacted
 ```
 
 Rules: the path is used **exactly as written in the API docs** (starts with `/v3`; query string
 goes in the path). `--method GET|POST|PUT|PATCH|DELETE` overrides the default. Output is always
 `{"code": <http status>, "data": <body>}` on stdout — check `code` yourself; stdout stays clean
-for piping. Transient failures (429/5xx) retry automatically honoring `Retry-After`, except a 429
+for piping. `--file <path>` is for an endpoint whose docs take `multipart/form-data` with a
+`file` field: it sends the file's bytes unchanged as that one part, with the file's name and a
+content type from its extension. It is a POST unless `--method` says otherwise, and it is the
+whole body, so never with `--body` or `GET`; a file that is missing, unreadable, a directory or
+`-` exits 2 before anything is sent. Transient failures (429/5xx) retry automatically honoring `Retry-After`, except a 429
 that names a `reference` or says a daily, weekly or active contacts limit was reached, which is
 never resent and comes back at once as the refusal it is.
 
@@ -172,6 +177,8 @@ explicit confirmation its Safety section requires.
 
 ## Changelog
 
+- 1.6.0 (2026-12-02): `reply api --file <path>` sends a file as an upload, `multipart/form-data` in
+  one part named `file`, and the rules for it.
 - 1.5.1 (2026-11-25): *Authentication* says which failed refresh needs a new sign-in: only
   `auth.refresh_failed`. After `rate_limited` or `reply.unavailable` the sign-in is kept and the
   command can run again.

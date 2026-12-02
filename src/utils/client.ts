@@ -34,11 +34,17 @@ const TLS_HANDSHAKE_CODES = [
     'UNABLE_TO_DECRYPT_CERT_SIGNATURE', 'UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY', 'INVALID_CA', 'HOSTNAME_MISMATCH',
 ];
 
+// A file sent as the whole body, multipart/form-data in one part.
+type Upload = {part: string; file_name: string; content_type: string; bytes: Uint8Array};
+
 type Request_opts = {
     headers?: Record<string, string>;   // extra request headers (e.g. X-TEAM-ID)
     kind?: Call_kind;                   // default: GET is a read, any other method a write
     signal?: AbortSignal;               // ends the request, and its retries, when it aborts
 };
+
+// request_raw alone sends a file, in place of a JSON body.
+type Raw_request_opts = Request_opts & {upload?: Upload};
 
 const hint_for = (status: number): string | undefined=>{
     switch (status)
@@ -62,6 +68,14 @@ const sleep = (ms: number): Promise<void>=>new Promise(resolve=>setTimeout(resol
 // the base or a missing leading slash on the endpoint (a query string rides along).
 const join_url = (base: string, endpoint: string): string=>
     `${base.replace(/\/+$/, '')}/${endpoint.replace(/^\/+/, '')}`;
+
+// A FormData is serialized afresh by each fetch, so the same one can be sent again on a retry. Its Content-Type is
+// left to fetch, which writes it with the boundary it chose.
+const form_of = (u: Upload): FormData=>{
+    const form = new FormData();
+    form.append(u.part, new Blob([new Uint8Array(u.bytes)], {type: u.content_type}), u.file_name);
+    return form;
+};
 
 const headers_to_object = (h: Headers): Record<string, string>=>{
     const o: Record<string, string> = {};
@@ -240,8 +254,11 @@ type Raw_response = {
     data: unknown;
     response_headers: Record<string, string>;
     // The request as sent — Authorization pre-redacted so the raw token never
-    // leaves this function (used by `api --verbose`).
-    request: {method: string; url: string; headers: Record<string, string>; body?: string};
+    // leaves this function (used by `api --verbose`). An upload is described, never copied.
+    request: {
+        method: string; url: string; headers: Record<string, string>; body?: string;
+        upload?: {part: string; file_name: string; content_type: string; size: number};
+    };
 };
 
 // Like `request`, but returns {status, data, …} for ANY final HTTP status instead
@@ -253,25 +270,33 @@ const request_raw = async(
     method: string,
     endpoint: string,
     body?: unknown,
-    opts: Request_opts = {},
+    opts: Raw_request_opts = {},
 ): Promise<Raw_response>=>{
     const url = join_url(base_url, endpoint);
+    const {upload} = opts;
     const headers: Record<string, string> = {
         'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json',
+        ...(upload ? {} : {'Content-Type': 'application/json'}),
         'User-Agent': user_agent(),
         ...(opts.headers ?? {}),
     };
-    const body_str = body !== undefined ? JSON.stringify(body) : undefined;
+    const body_str = body !== undefined && !upload ? JSON.stringify(body) : undefined;
     const init: RequestInit = {method, headers, ...(opts.signal ? {signal: opts.signal} : {})};
-    if (body_str !== undefined)
+    if (upload)
+    {
+        init.body = form_of(upload);
+    }
+    else if (body_str !== undefined)
     {
         init.body = body_str;
     }
-    const request_view = {
+    const request_view: Raw_response['request'] = {
         method, url,
         headers: {...headers, Authorization: `Bearer ${REDACTED}`},
         ...(body_str !== undefined ? {body: body_str} : {}),
+        ...(upload ? {upload: {
+            part: upload.part, file_name: upload.file_name, content_type: upload.content_type, size: upload.bytes.byteLength,
+        }} : {}),
     };
     const {res, text} = await send(url, init, kind_of(method, opts));
     return {
@@ -294,4 +319,4 @@ const create_client = (
 });
 
 export {request, get, request_raw, create_client, parse_retry_after, failure_detail, sleep};
-export type {Request_opts, Client, Raw_response, Call_kind};
+export type {Request_opts, Client, Raw_response, Call_kind, Upload};

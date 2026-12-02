@@ -6,7 +6,7 @@ description: >
   Use before calling any non-trivial v3 endpoint, when choosing an endpoint for a task,
   or when an API call fails and needs interpretation.
 metadata:
-  version: 1.6.0
+  version: 1.7.0
   pack: reply-adapter
   category: execution
   maturity: reviewed
@@ -59,6 +59,10 @@ per-page `.md` fetches; the spec is large.
 ### Conventions
 
 - REST, plural nouns: `GET` read, `POST` create, `PATCH` update, `DELETE` remove; JSON bodies.
+- **Uploads:** an endpoint whose page takes `multipart/form-data` with a `file` field, such as
+  `POST /v3/support/requests/{id}/attachments`, gets the file through
+  `reply api <path> --file <local path>`: the bytes unchanged, the file's name, and a content type
+  from its extension. The page's own limits (size, count) are checked by Reply, not the CLI.
 - **Errors** are RFC 9457 `application/problem+json` with a stable `code` slug
   (`<resource>.<variant>`, e.g. `webHook.invalidEvent`). Validation 400s add an `errors[]` array
   with JSON Pointers to the offending fields — read them, fix, retry once.
@@ -214,6 +218,8 @@ skill's confirmation rules — especially anything that sends messages or starts
 
 ## Changelog
 
+- 1.7.0 (2026-12-02): *Conventions* says how an endpoint that takes a file gets one:
+  `reply api --file`.
 - 1.6.0 (2026-11-23): *Direct sends* says how to send an email as a follow-up in an earlier direct
   email's thread with `--follows`, and what `follows.not_available` means.
 - 1.5.1 (2026-11-05): *Conventions* and the error table say that a 429 naming a `reference` or
