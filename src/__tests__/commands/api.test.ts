@@ -257,6 +257,111 @@ describe('handle_api --file', ()=>{
     });
 });
 
+describe('handle_api --header', ()=>{
+    // Catches a given header dropped (one named __proto__ too, which a plain object swallows), cut at its second colon,
+    // or sent with the spaces around its value.
+    it('adds each given header as typed, beside the CLI\'s own, its value cut at the first colon and trimmed', async()=>{
+        mock_fetch.mockResolvedValue(res({id: 1}, 201));
+        const {c, credential_read} = watched_ctx();
+        await capture(()=>handle_api('/v3/sequences', {body: '{"name":"Q1"}', header: ['Idempotency-Key: 3f9c1e', 'X-Trace:  a:b:c \t',
+            '__proto__: p']}, c, {}));
+        // The refusals' "before the credential" holds only while this spy is live: a REPLY_API_KEY in the
+        // environment is read first and leaves it unasked.
+        expect(credential_read()).toBe(true);
+        expect(sent_init().headers).toMatchObject({'Content-Type': 'application/json', 'Idempotency-Key': '3f9c1e', 'X-Trace': 'a:b:c'});
+        expect(Object.entries(sent_init().headers)).toContainEqual(['__proto__', 'p']);
+        expect(sent_init().body).toBe('{"name":"Q1"}');
+    });
+
+    it('goes with --file and with no body', async()=>{
+        mock_fetch.mockImplementation(async()=>res({}, 200));
+        await capture(()=>handle_api('/x', {file: write_file('a.png'), header: ['Idempotency-Key: k-1']}, ctx(), {}));
+        await capture(()=>handle_api('/x', {header: ['Accept: application/json', 'X-Empty:']}, ctx(), {}));
+        expect(sent_init(0).headers['Idempotency-Key']).toBe('k-1');
+        expect(sent_init(0).body).toBeInstanceOf(FormData);
+        expect(sent_init(1)).toMatchObject({method: 'GET', headers: {'Accept': 'application/json', 'X-Empty': ''}});
+        expect(sent_init(1).body).toBeUndefined();
+    });
+
+    // Catches a credential, given with --header or sent back, printed in a trace that gets pasted into an issue, and a
+    // header a caller debugs with (no bare "key" in the rule) hidden with them.
+    it('--verbose shows a given header as it shows the others, and hides one whose name carries a credential, both ways', async()=>{
+        mock_fetch.mockResolvedValue(new Response('{}', {status: 200, headers: {'Content-Type': 'application/json', 'X-Auth-Token': 'SECRET'}}));
+        const {err} = await capture(()=>handle_api('/x', {header: ['Idempotency-Key: k-1', 'Cookie: s=SECRET',
+            'Proxy-Authorization: Basic SECRET', 'X-Api-Key: SECRET']}, ctx(), {verbose: true}));
+        expect(err).toContain('> Idempotency-Key: k-1');
+        for (const name of ['Cookie', 'Proxy-Authorization', 'X-Api-Key'])
+        {
+            expect(err).toContain(`> ${name}: ••••••••`);
+        }
+        expect(err).toContain('< x-auth-token: ••••••••');
+        expect(err).not.toContain('SECRET');
+    });
+
+    // A refusal never repeats a value, which may be a secret.
+    const refuses = async(header: string[], ...named: string[])=>{
+        const {c, credential_read} = watched_ctx();
+        const err = await handle_api('/x', {body: '{}', header}, c, {}).catch(e=>e);
+        expect(err).toBeInstanceOf(UsageError);
+        expect([err.exit_code, err.code]).toEqual([2, 'usage.api']);
+        for (const n of named)
+        {
+            expect(err.message).toContain(n);
+        }
+        expect(`${err.message} ${err.hint ?? ''}`).not.toContain('SECRET');
+        expect(credential_read()).toBe(false);
+        expect(mock_fetch).not.toHaveBeenCalled();
+    };
+
+    it.each([
+        ['a line with no colon', ['Bearer SECRET'], 'Name: value'],
+        ['an empty name', [': SECRET'], 'Name: value'],
+        ['a name with a space', ['X Trace: SECRET'], "'X Trace'"],
+        ['a name with a character HTTP refuses', ['X(Trace): SECRET'], "'X(Trace)'"],
+        ['a line break in the value', ['X-Trace: SECRET\nX-Other: 1'], 'X-Trace', 'line break'],
+        ['a carriage return in the value', ['X-Trace: SECRET\r'], 'X-Trace', 'line break'],
+        ['a control character in the value', ['X-Trace: SECRET\u0001'], 'X-Trace'],
+        ['a character beyond ASCII in the value', ['X-Trace: café SECRET'], 'X-Trace'],
+        ['a character fetch cannot send at all', ['X-Trace: snow☃ SECRET'], 'X-Trace'],
+        ['the same name twice, in another case', ['Idempotency-Key: SECRET', 'idempotency-key: SECRET'], 'idempotency-key', 'twice'],
+    ])('refuses %s: exit 2, usage.api, before the credential and any request', async(_name, header, ...named)=>{
+        await refuses(header, ...named);
+    });
+
+    // Catches a header of the CLI's own replaced, sent twice, or dropped without a word.
+    it.each([
+        ['authorization: Bearer SECRET', 'Authorization', '--api-key'],
+        ['USER-AGENT: SECRET', 'User-Agent', 'REPLY_CLIENT'],
+        ['content-type: SECRET', 'Content-Type', '--file'],
+        ['x-team-id: SECRET', 'X-TEAM-ID', '--team-id'],
+        ['X-User-Id: SECRET', 'X-USER-ID', '--user-id'],
+        ['x-user-email: SECRET', 'X-User-Email', '--user-email'],
+    ])('refuses %s: the CLI sets %s itself (%s)', async(line, name, way)=>{
+        await refuses([line], name, way);
+    });
+
+    // Headers fetch rewrites without a word (Host, Connection) or fails the request on, which a write would report as
+    // an outcome unknown (exit 3) although nothing was sent.
+    it.each(['Host', 'Content-Length', 'Transfer-Encoding', 'Connection', 'Keep-Alive', 'Upgrade', 'Expect'])(
+        'refuses %s, which the HTTP connection sets', async(name)=>{
+            await refuses([`${name.toLowerCase()}: SECRET`], name);
+        });
+
+    // Catches a header the CLI comes to set that --header could still replace.
+    it('refuses every header the CLI sets on a call', async()=>{
+        mock_fetch.mockImplementation(async()=>res({}, 200));
+        await capture(()=>handle_api('/x', {body: '{}'}, ctx(), {teamId: '7', userId: '9'}));
+        await capture(()=>handle_api('/x', {file: write_file('a.png')}, ctx(), {teamId: '7', userEmail: 'a@b.co'}));
+        const names = new Set(mock_fetch.mock.calls.flatMap(([, init])=>Object.keys((init as {headers: object}).headers)));
+        expect([...names].sort()).toEqual(['Authorization', 'Content-Type', 'User-Agent', 'X-TEAM-ID', 'X-USER-ID', 'X-User-Email']);
+        mock_fetch.mockReset();
+        for (const name of names)
+        {
+            await refuses([`${name}: SECRET`], name);
+        }
+    });
+});
+
 describe('content_type_of', ()=>{
     it.each([
         ['shot.png', 'image/png'], ['SHOT.PNG', 'image/png'], ['a.jpg', 'image/jpeg'], ['a.jpeg', 'image/jpeg'],
@@ -270,8 +375,8 @@ describe('content_type_of', ()=>{
 });
 
 // The built CLI and Node's own fetch, with no stub: what a listener on 127.0.0.1 receives is what Reply would. It
-// catches what a stub can't: a JSON Content-Type left on the upload, a missing boundary, bytes changed on the way, and
-// a body that can't be sent a second time.
+// catches what a stub can't: a JSON Content-Type left on the upload, a missing boundary, bytes changed on the way, a
+// body that can't be sent a second time, and a given header that doesn't reach the wire as typed.
 describe('the built CLI sends an upload that arrives as it was', ()=>{
     const CLI = path.resolve(__dirname, '..', '..', '..', 'dist', 'index.js');
 
@@ -326,8 +431,8 @@ describe('the built CLI sends an upload that arrives as it was', ()=>{
             child.on('close', code=>resolve({code, stdout, stderr}));
         });
 
-    it('as multipart/form-data with its boundary, one part named file with its name, type and bytes, sent again '
-        + 'whole after a short 429', async()=>{
+    it('as multipart/form-data with its boundary, one part named file with its name, type and bytes, and a given '
+        + 'header, sent again whole after a short 429', async()=>{
         expect(fs.existsSync(CLI), `${CLI} is missing: run \`npm run build\` first`).toBe(true);
         const fake = await listen([[429, {'Retry-After': '0'}, {title: 'Too Many Requests'}], [201, {}, {id: 119857}]]);
         try {
@@ -338,7 +443,8 @@ describe('the built CLI sends an upload that arrives as it was', ()=>{
                 HOME: dir, USERPROFILE: dir, APPDATA: dir, XDG_CONFIG_HOME: dir,
             };
             const f = write_file('shot.png');
-            const r = await run_cli(['--json', '-k', 'made-up-key', 'api', '/v3/support/requests/CS-1234/attachments', '--file', f], env);
+            const r = await run_cli(['--json', '-k', 'made-up-key', 'api', '/v3/support/requests/CS-1234/attachments', '--file', f,
+                '--header', 'Idempotency-Key: 3f9c1e', '--header', 'X-Trace: a:b'], env);
             expect(r.code, r.stderr).toBe(0);
             expect(JSON.parse(r.stdout)).toEqual({code: 201, data: {id: 119857}});
             expect(fake.arrived).toHaveLength(2);
@@ -346,6 +452,7 @@ describe('the built CLI sends an upload that arrives as it was', ()=>{
             {
                 expect([a.method, a.url]).toEqual(['POST', '/v3/support/requests/CS-1234/attachments']);
                 expect(a.headers.authorization).toBe('Bearer made-up-key');
+                expect([a.headers['idempotency-key'], a.headers['x-trace']]).toEqual(['3f9c1e', 'a:b']);
                 const boundary = /^multipart\/form-data; boundary=(\S+)$/.exec(a.headers['content-type'] ?? '')?.[1];
                 expect(boundary, a.headers['content-type']).toBeDefined();
                 const parts = parts_of(a.body, boundary as string);

@@ -1,7 +1,10 @@
 import fs from 'fs';
 import nodepath from 'path';
 import {Command} from 'commander';
+import {HEADER_TEAM_ID, HEADER_USER_ID, HEADER_USER_EMAIL} from '../api/headers';
+import {env_var} from '../config';
 import {build_context, type Cli_context} from '../context';
+import {collect} from '../operations/options';
 import {request_raw, type Raw_response, type Upload} from '../utils/client';
 import {team_error_guidance} from '../teams';
 import {authed} from './authed';
@@ -29,14 +32,20 @@ const read_globals = (cmd: Command): Global_opts=>{
     };
 };
 
+// A header whose name carries a credential, given with --header or sent back. No bare "key", which would hide
+// Idempotency-Key.
+const SECRET_HEADER = /authorization|cookie|api[-_]?key|token|secret|password/i;
+
+const shown = (name: string, value: string): string=>SECRET_HEADER.test(name) ? REDACTED : value;
+
 // curl -v-style request/response trace to stderr (keeps stdout the clean
-// {code, data}). Authorization is already redacted by request_raw; redact any
-// cookie header defensively.
+// {code, data}). Authorization arrives redacted by request_raw, its scheme kept;
+// any other header whose name carries a credential is hidden, both ways.
 const print_trace = (r: Raw_response): void=>{
     const lines = [`> ${r.request.method} ${r.request.url}`];
     for (const [k, v] of Object.entries(r.request.headers))
     {
-        lines.push(`> ${k}: ${v}`);
+        lines.push(`> ${k}: ${k === 'Authorization' ? v : shown(k, v)}`);
     }
     if (r.request.body)
     {
@@ -50,7 +59,7 @@ const print_trace = (r: Raw_response): void=>{
     lines.push(`< ${r.status}`);
     for (const [k, v] of Object.entries(r.response_headers))
     {
-        lines.push(`< ${k}: ${/cookie/i.test(k) ? REDACTED : v}`);
+        lines.push(`< ${k}: ${shown(k, v)}`);
     }
     console.error(lines.join('\n'));
 };
@@ -107,6 +116,78 @@ const read_upload = (file: string | undefined): Upload | undefined=>{
     return {part: UPLOAD_PART, file_name, content_type: content_type_of(file_name), bytes};
 };
 
+// RFC 9110's token: what an HTTP header name may hold.
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+// Printable ASCII, space and tab: what fetch sends byte for byte. It fails on a control character and on anything
+// above U+00FF, and sends U+0080 to U+00FF as one byte each, not as UTF-8.
+const HEADER_VALUE = /^[\t\x20-\x7e]*$/;
+
+// Every header the CLI sets on a call of its own, with where it comes from instead.
+const OWN_HEADERS: [string, string][] = [
+    ['Authorization', `the credential (--api-key, ${env_var('API_KEY')} or the sign-in)`],
+    ['User-Agent', `its own name and version; ${env_var('CLIENT')}=<name>/<version> puts yours before them`],
+    ['Content-Type', 'the body (application/json for --body, multipart/form-data with its boundary for --file)'],
+    [HEADER_TEAM_ID, `--team-id (or ${env_var('TEAM_ID')}, or the profile's team)`],
+    [HEADER_USER_ID, '--user-id'],
+    [HEADER_USER_EMAIL, '--user-email'],
+];
+// The connection's own. Node's fetch replaces Host and an unknown Connection value without a word, fails on
+// Transfer-Encoding, Keep-Alive, Upgrade and Expect, and fails or hangs on a Content-Length that does not match the
+// body; a write would report such a failure as an outcome unknown although nothing left.
+const CONNECTION_HEADERS = ['Host', 'Content-Length', 'Transfer-Encoding', 'Connection', 'Keep-Alive', 'Upgrade', 'Expect'];
+
+const header_usage = (message: string, hint?: string): UsageError=>new UsageError(message, {code: 'usage.api', hint});
+
+// The --header lines as headers to add. A refusal names the header, never its value, which may be a secret.
+const parse_headers = (lines: string[]): Record<string, string>=>{
+    // No prototype, so a header named __proto__ is kept like any other.
+    const headers: Record<string, string> = Object.create(null);
+    const seen = new Set<string>();
+    for (const line of lines)
+    {
+        const colon = line.indexOf(':');
+        if (colon <= 0)
+        {
+            throw header_usage(`--header takes 'Name: value'; one has ${colon < 0 ? 'no colon' : 'no name before its colon'}.`);
+        }
+        const name = line.slice(0, colon);
+        const raw = line.slice(colon + 1);
+        if (!HEADER_NAME.test(name))
+        {
+            throw header_usage(`--header '${name}' is not a header name.`,
+                'A name holds letters, digits and !#$%&\'*+-.^_`|~ only, with no space before its colon.');
+        }
+        const lower = name.toLowerCase();
+        const own = OWN_HEADERS.find(([n])=>n.toLowerCase() === lower);
+        if (own)
+        {
+            throw header_usage(`--header cannot set ${own[0]}: the CLI sets it from ${own[1]}.`);
+        }
+        const connection = CONNECTION_HEADERS.find(n=>n.toLowerCase() === lower);
+        if (connection)
+        {
+            throw header_usage(`--header cannot set ${connection}: the HTTP connection sets it.`);
+        }
+        if (seen.has(lower))
+        {
+            throw header_usage(`--header gives ${name} twice; give each header once.`);
+        }
+        if (/[\r\n]/.test(raw))
+        {
+            throw header_usage(`--header ${name} has a line break in its value.`);
+        }
+        const value = raw.replace(/^[\t ]+|[\t ]+$/g, '');
+        if (!HEADER_VALUE.test(value))
+        {
+            throw header_usage(`--header ${name} has a character in its value that cannot be sent as typed.`,
+                'A value holds printable ASCII, spaces and tabs only.');
+        }
+        seen.add(lower);
+        headers[name] = value;
+    }
+    return headers;
+};
+
 const resolve_method = (flag: string | undefined, has_body: boolean): string=>{
     if (flag === undefined)
     {
@@ -158,15 +239,16 @@ const assert_api_path = (path: string): void=>{
     throw new UsageError(`The path must start with '/' — got '${path}'.`, {code: 'usage.api', hint});
 };
 
+type Api_opts = {method?: string; body?: string; file?: string; header?: string[]};
+
 // Raw passthrough to a v3 endpoint. Prints {code, data} for any status; exits 1
 // on >=400. On a team/user-resolution conflict, adds tailored guidance to stderr
 // — this is the workload surface where such guidance belongs.
-type Api_opts = {method?: string; body?: string; file?: string};
-
 const handle_api = async(
     path: string, opts: Api_opts, ctx: Cli_context, g: Global_opts,
 ): Promise<void>=>{
     assert_api_path(path);
+    const given = parse_headers(opts.header ?? []);
     if (opts.file !== undefined && opts.body !== undefined)
     {
         throw new UsageError('Give --file or --body, not both: either one is the whole request body.', {code: 'usage.api'});
@@ -182,7 +264,8 @@ const handle_api = async(
     }
     const {token, headers} = await authed(ctx, g);
     // Literal: the request URL is exactly api_base + the path the caller typed.
-    const resp = await request_raw(ctx.api_base, token, method, path, body, {headers, ...(upload ? {upload} : {})});
+    const resp = await request_raw(ctx.api_base, token, method, path, body,
+        {headers: {...headers, ...given}, ...(upload ? {upload} : {})});
     const {status, data} = resp;
     if (g.verbose)
     {
@@ -205,6 +288,7 @@ const api_command = new Command('api')
     .option('--method <verb>', 'HTTP method (default GET; POST when --body or --file is given)')
     .option('--body <json>', 'JSON body: inline, @file, or - for stdin')
     .option('--file <path>', 'Send a file as multipart/form-data, in one part named "file"')
+    .option('--header <header>', 'Add a request header, \'Name: value\' (repeat for more)', collect, [])
     .description('Raw authenticated request to a v3 endpoint; prints {code, data}')
     .addHelpText('after',
         '\nDocs: https://docs.reply.io/api-reference/introduction\n'
@@ -218,15 +302,21 @@ const api_command = new Command('api')
         + '  reply api /v3/contacts --body @contact.json # create a contact (POST; body per docs)\n'
         + '  echo \'<json>\' | reply api /v3/contacts --body -   # body from stdin\n'
         + '  reply api /v3/support/requests/CS-1234/attachments --file shot.png   # upload a file\n'
+        + '  reply api /v3/sequences --body @sequence.json --header \'Idempotency-Key: 3f9c1e\'\n'
         + '\n--file sends the file\'s bytes as they are, with its name and a type from its\n'
         + 'extension (application/octet-stream when the CLI does not know it).\n'
+        + '\n--header cannot set a header the CLI sets itself: Authorization, User-Agent,\n'
+        + 'Content-Type, X-TEAM-ID, X-USER-ID, X-User-Email (use --api-key, --team-id,\n'
+        + '--user-id, --user-email), nor one the HTTP connection sets: Host,\n'
+        + 'Content-Length, Transfer-Encoding, Connection, Keep-Alive, Upgrade, Expect.\n'
         + '\nGit Bash / MSYS on Windows rewrites a leading-slash argument into a Windows\n'
         + 'path, and quoting does not help. Double the slash — reply api //v3/whoami —\n'
         + 'or set MSYS_NO_PATHCONV=1. PowerShell, macOS and Linux are unaffected.')
     .action(async function(this: Command, path: string) {
         const g = read_globals(this);
         const o = this.opts();
-        await handle_api(path, {method: o.method, body: o.body, file: o.file}, build_context({profile: g.profile}), g);
+        await handle_api(path, {method: o.method, body: o.body, file: o.file, header: o.header},
+            build_context({profile: g.profile}), g);
     });
 
 export {api_command, handle_api, read_body_arg, assert_api_path, content_type_of};

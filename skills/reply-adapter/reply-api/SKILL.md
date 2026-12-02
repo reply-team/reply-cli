@@ -63,6 +63,10 @@ per-page `.md` fetches; the spec is large.
   `POST /v3/support/requests/{id}/attachments`, gets the file through
   `reply api <path> --file <local path>`: the bytes unchanged, the file's name, and a content type
   from its extension. The page's own limits (size, count) are checked by Reply, not the CLI.
+- **Request headers:** a header a page names, such as the `Idempotency-Key` of
+  `POST /v3/sequences`, goes as `reply api <path> --header 'Idempotency-Key: <key>'` (repeat
+  `--header` for more). The credential, team and user headers are never set this way: they come
+  from the sign-in, `--team-id`, `--user-id` and `--user-email`.
 - **Errors** are RFC 9457 `application/problem+json` with a stable `code` slug
   (`<resource>.<variant>`, e.g. `webHook.invalidEvent`). Validation 400s add an `errors[]` array
   with JSON Pointers to the offending fields — read them, fix, retry once.
@@ -218,8 +222,8 @@ skill's confirmation rules — especially anything that sends messages or starts
 
 ## Changelog
 
-- 1.7.0 (2026-12-02): *Conventions* says how an endpoint that takes a file gets one:
-  `reply api --file`.
+- 1.7.0 (2026-12-02): *Conventions* says how an endpoint that takes a file gets one,
+  `reply api --file`, and how a request header the docs name is sent, `reply api --header`.
 - 1.6.0 (2026-11-23): *Direct sends* says how to send an email as a follow-up in an earlier direct
   email's thread with `--follows`, and what `follows.not_available` means.
 - 1.5.1 (2026-11-05): *Conventions* and the error table say that a 429 naming a `reference` or
