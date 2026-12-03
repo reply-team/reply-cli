@@ -685,6 +685,22 @@ no name, and a file that is missing, can't be read or is a directory, are usage
 errors (exit 2) before anything is sent; so is `@-`, since a file is never read
 from stdin. The size limit is the endpoint's.
 
+`--header 'Name: value'` adds a request header, and can be given again for more,
+with `--body`, with `--form` or with neither: for example the `Idempotency-Key`
+that the docs of a create such as `POST /v3/sequences` describe. The value is
+everything after the first colon, with the spaces around it dropped. A line with
+no colon, a name HTTP doesn't allow, a value with a line break or with anything
+but printable ASCII, spaces and tabs, and the same name twice (in any case) are
+usage errors (exit 2) before anything is sent; the error names the header, never
+its value.
+So is a header the CLI sets itself, which is never replaced or sent twice:
+`Authorization` (from the credential), `User-Agent` (the CLI's own;
+`REPLY_CLIENT` adds your client's name), `Content-Type` (from the body),
+`X-TEAM-ID`, `X-USER-ID` and `X-User-Email` (from `--team-id`, `--user-id` and
+`--user-email`). So, too, are the HTTP connection's own headers, `Host`,
+`Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade` and
+`Expect`, which Node's `fetch` either rewrites or fails on.
+
 ```sh
 reply api /v3/whoami                          # your identity + team
 reply api /v3/sequences                       # list sequences
@@ -694,6 +710,7 @@ reply api /v3/contacts --body @contact.json   # create a contact (POST; body sch
 echo '<json>' | reply api /v3/contacts --body -   # body from stdin
 reply api /v3/support/requests/CS-1234/attachments --form file=@shot.png   # add a file to a support request
 reply api /v3/voices --form audioFile=@sample.mp3 --form 'name=Sales voice' --form languageCode=en   # a file and two texts
+reply api /v3/sequences --body @sequence.json --header 'Idempotency-Key: 3f9c1e'   # a create safe to repeat
 reply api /v3/whoami --verbose                # full request/response on stderr
 ```
 
@@ -703,7 +720,10 @@ stderr. Add `--verbose` for a full request/response trace on stderr with
 credentials redacted; stdout stays the plain JSON, so pipes keep working. The
 trace shows each part of a form on a line of its own, a file by its name, file
 name, content type and size, a text by its name and size, never a file's bytes or
-a text's value.
+a text's value. A header given with `--header` shows as the others do, except that
+a header whose name carries a credential is hidden, sent or answered: `Cookie`,
+`Set-Cookie`, `Proxy-Authorization`, or a name with `api-key`, `api_key`,
+`apikey`, `token`, `secret` or `password` in it.
 
 A write through `reply api` (POST, PUT, PATCH, DELETE) is never resent on a 5xx or on a
 connection that broke after sending. That last case exits 3: the write may have happened. `reply api`

@@ -273,6 +273,21 @@ describe('the program', ()=>{
         expect((mock_fetch.mock.calls[0] as [string, RequestInit])[0]).toBe('https://api.reply.io/v3/inbox/threads/changes?cursor=c1&top=50');
     });
 
+    // Catches commander keeping only the last --header, and a refused header that still reaches Reply.
+    it('api takes --header again and again; a header the CLI sets exits 2 with usage.api before any request', async()=>{
+        mock_fetch.mockRejectedValue(lost_connection());
+        const sent = await run_program(['--json', '-k', 'key-1', 'api', '/v3/sequences', '--body', '{}',
+            '--header', 'Idempotency-Key: 3f9c1e', '--header', 'X-Trace: a:b']);
+        expect(sent.code).toBe(3);
+        expect((mock_fetch.mock.calls[0] as [string, RequestInit])[1].headers)
+            .toMatchObject({'Authorization': 'Bearer key-1', 'Idempotency-Key': '3f9c1e', 'X-Trace': 'a:b'});
+        mock_fetch.mockReset();
+        const {code, err} = await run_program(['--json', '-k', 'key-1', 'api', '/v3/sequences', '--header', 'X-Team-Id: 7']);
+        expect(code).toBe(2);
+        expect(JSON.parse(err)).toMatchObject({error: {code: 'usage.api'}});
+        expect(mock_fetch).not.toHaveBeenCalled();
+    });
+
     it('a usage error exits 2 before any request', async()=>{
         const {code, err} = await run_program(['--json', '-k', 'key-1', 'sequence', 'stats', '123', '--from', '2026-10-02', '--to', '2026-10-01']);
         expect(code).toBe(2);

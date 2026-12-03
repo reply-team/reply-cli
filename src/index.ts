@@ -107,6 +107,8 @@ Raw API (agent/CI escape hatch) — docs: https://docs.reply.io/api-reference/in
     ${PROGRAM_NAME} api /v3/contacts --body @c.json  # POST (a body switches method; schema per docs)
     ${PROGRAM_NAME} api /v3/support/requests/CS-1234/attachments --form file=@shot.png
                                            # POST multipart/form-data: name=@path a file, name=value a text
+    ${PROGRAM_NAME} api /v3/sequences --body @s.json --header 'Idempotency-Key: 3f9c1e'
+                                           # a request header of your own (repeat for more)
     ${PROGRAM_NAME} api /v3/whoami --verbose         # full req/resp to stderr (creds redacted)
   Prints {code, data}; exits non-zero on HTTP >= 400.
 
