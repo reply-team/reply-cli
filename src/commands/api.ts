@@ -1,6 +1,9 @@
+import fs from 'fs';
+import nodepath from 'path';
 import {Command} from 'commander';
 import {build_context, type Cli_context} from '../context';
-import {request_raw, type Raw_response} from '../utils/client';
+import {collect} from '../operations/options';
+import {request_raw, type Raw_response, type Form_part} from '../utils/client';
 import {team_error_guidance} from '../teams';
 import {authed} from './authed';
 import {UsageError} from '../utils/errors';
@@ -40,6 +43,16 @@ const print_trace = (r: Raw_response): void=>{
     {
         lines.push('>', `> ${r.request.body}`);
     }
+    if (r.request.form)
+    {
+        lines.push('>');
+        for (const p of r.request.form)
+        {
+            lines.push('file_name' in p
+                ? `> multipart/form-data: part "${p.name}", file "${p.file_name}", ${p.content_type}, ${p.size} bytes`
+                : `> multipart/form-data: part "${p.name}", text, ${p.size} bytes`);
+        }
+    }
     lines.push(`< ${r.status}`);
     for (const [k, v] of Object.entries(r.response_headers))
     {
@@ -56,6 +69,60 @@ const ALLOWED_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
 // stdin reader keeps it unit-testable.
 const read_body_arg = (raw: string | undefined, read_stdin: () => string = read_all_stdin): unknown=>
     raw === undefined ? undefined : read_json_arg(raw, {flag: '--body', what: 'body', code: 'usage.api', read_stdin});
+
+const CONTENT_TYPES: Record<string, string> = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+    pdf: 'application/pdf', txt: 'text/plain', log: 'text/plain', md: 'text/markdown', json: 'application/json',
+    har: 'application/json', jsonl: 'application/x-ndjson', csv: 'text/csv', zip: 'application/zip',
+};
+
+const content_type_of = (file_name: string): string=>
+    CONTENT_TYPES[nodepath.extname(file_name).slice(1).toLowerCase()] ?? 'application/octet-stream';
+
+// The file's bytes as they are on disk, read whole before anything is sent: a form is sent again after a failure to
+// connect or a short 429, which a stream could not be.
+const read_file_part = (name: string, file: string): Form_part=>{
+    if (file === '-')
+    {
+        throw new UsageError(`--form ${name}=@- would read stdin, which --form does not do.`, {
+            code: 'usage.api', hint: 'Write the content to a file and give its path.',
+        });
+    }
+    let bytes: Buffer<ArrayBuffer>;
+    try {
+        if (fs.statSync(file).isDirectory())
+        {
+            throw new UsageError(`Could not read '${file}' for --form ${name}: it is a directory.`, {
+                code: 'usage.api',
+            });
+        }
+        bytes = fs.readFileSync(file);
+    } catch (e) {
+        if (e instanceof UsageError)
+        {
+            throw e;
+        }
+        throw new UsageError(`Could not read '${file}' for --form ${name}.`, {
+            code: 'usage.api', hint: (e as Error).message,
+        });
+    }
+    const file_name = nodepath.basename(file);
+    return {name, file_name, content_type: content_type_of(file_name), bytes};
+};
+
+// Each --form field as a part, in the order given, split at its first '=': name=@path a file (everything after the @
+// is the path, as typed), name=value a text.
+const parse_form = (fields: string[]): Form_part[]=>fields.map(field=>{
+    const eq = field.indexOf('=');
+    if (eq <= 0)
+    {
+        const missing = eq < 0 ? 'no =' : 'no name before its =';
+        throw new UsageError(`--form takes name=value or name=@path; '${field}' has ${missing}.`, {code: 'usage.api'});
+    }
+    const name = field.slice(0, eq);
+    const value = field.slice(eq + 1);
+    return value.startsWith('@') ? read_file_part(name, value.slice(1)) : {name, value};
+});
 
 const resolve_method = (flag: string | undefined, has_body: boolean): string=>{
     if (flag === undefined)
@@ -108,18 +175,33 @@ const assert_api_path = (path: string): void=>{
     throw new UsageError(`The path must start with '/' — got '${path}'.`, {code: 'usage.api', hint});
 };
 
+type Api_opts = {method?: string; body?: string; form?: string[]};
+
 // Raw passthrough to a v3 endpoint. Prints {code, data} for any status; exits 1
 // on >=400. On a team/user-resolution conflict, adds tailored guidance to stderr
 // — this is the workload surface where such guidance belongs.
 const handle_api = async(
-    path: string, opts: {method?: string; body?: string}, ctx: Cli_context, g: Global_opts,
+    path: string, opts: Api_opts, ctx: Cli_context, g: Global_opts,
 ): Promise<void>=>{
     assert_api_path(path);
+    const fields = opts.form ?? [];
+    if (fields.length > 0 && opts.body !== undefined)
+    {
+        throw new UsageError('Give --form or --body, not both: either one is the whole request body.', {code: 'usage.api'});
+    }
+    const form = parse_form(fields);
     const body = read_body_arg(opts.body);
-    const method = resolve_method(opts.method, body !== undefined);
+    const method = resolve_method(opts.method, body !== undefined || form.length > 0);
+    if (form.length > 0 && method === 'GET')
+    {
+        throw new UsageError('--form cannot go with GET: a GET carries no body.', {
+            code: 'usage.api', hint: 'Leave --method out for a POST, or give POST, PUT, PATCH or DELETE.',
+        });
+    }
     const {token, headers} = await authed(ctx, g);
     // Literal: the request URL is exactly api_base + the path the caller typed.
-    const resp = await request_raw(ctx.api_base, token, method, path, body, {headers});
+    const resp = await request_raw(ctx.api_base, token, method, path, body,
+        {headers, ...(form.length > 0 ? {form} : {})});
     const {status, data} = resp;
     if (g.verbose)
     {
@@ -139,8 +221,10 @@ const handle_api = async(
 
 const api_command = new Command('api')
     .argument('<path>', 'v3 path as in the docs, e.g. /v3/whoami; query goes in the path')
-    .option('--method <verb>', 'HTTP method (default GET; POST when --body is given)')
+    .option('--method <verb>', 'HTTP method (default GET; POST when --body or --form is given)')
     .option('--body <json>', 'JSON body: inline, @file, or - for stdin')
+    .option('--form <field>', 'A multipart/form-data part: name=@path sends a file, name=value a text (repeat for more)',
+        collect, [])
     .description('Raw authenticated request to a v3 endpoint; prints {code, data}')
     .addHelpText('after',
         '\nDocs: https://docs.reply.io/api-reference/introduction\n'
@@ -153,13 +237,19 @@ const api_command = new Command('api')
         + '  reply api /v3/sequences/12345               # one sequence by id\n'
         + '  reply api /v3/contacts --body @contact.json # create a contact (POST; body per docs)\n'
         + '  echo \'<json>\' | reply api /v3/contacts --body -   # body from stdin\n'
+        + '  reply api /v3/support/requests/CS-1234/attachments --form file=@shot.png   # add a file\n'
+        + '  reply api /v3/voices --form audioFile=@sample.mp3 --form \'name=Sales voice\' --form languageCode=en\n'
+        + '\n--form sends its parts in the order given, each under the name you give it:\n'
+        + 'the field names in the endpoint\'s docs. A file\'s bytes go as they are, with its\n'
+        + 'name and a type from its extension (application/octet-stream when the CLI does\n'
+        + 'not know it). A value that starts with @ is always a file\'s path, never a text.\n'
         + '\nGit Bash / MSYS on Windows rewrites a leading-slash argument into a Windows\n'
         + 'path, and quoting does not help. Double the slash — reply api //v3/whoami —\n'
         + 'or set MSYS_NO_PATHCONV=1. PowerShell, macOS and Linux are unaffected.')
     .action(async function(this: Command, path: string) {
         const g = read_globals(this);
         const o = this.opts();
-        await handle_api(path, {method: o.method, body: o.body}, build_context({profile: g.profile}), g);
+        await handle_api(path, {method: o.method, body: o.body, form: o.form}, build_context({profile: g.profile}), g);
     });
 
-export {api_command, handle_api, read_body_arg, assert_api_path};
+export {api_command, handle_api, read_body_arg, assert_api_path, content_type_of};

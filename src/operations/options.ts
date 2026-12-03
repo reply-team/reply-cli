@@ -94,6 +94,8 @@ const parse_idempotency_key = (raw: string): string=>{
     return raw;
 };
 
+const collect = (value: string, previous: string[]): string[]=>[...previous, value];
+
 const parse_choice =<T extends string>(raw: string | undefined, label: string, allowed: readonly T[]): T | undefined=>{
     if (raw === undefined)
     {
@@ -108,5 +110,6 @@ const parse_choice =<T extends string>(raw: string | undefined, label: string, a
 
 export {
     read_op_globals, parse_id, parse_int_in, parse_iso, parse_moment, parse_idempotency_key, parse_choice, LARGEST_REPLY_ID, LARGEST_SAFE_ID,
+    collect,
 };
 export type {Op_globals};

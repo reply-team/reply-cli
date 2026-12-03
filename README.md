@@ -668,6 +668,23 @@ string goes in the path. The request URL is literally `api_base + path`, and the
 profile stores the host **without** `/v3`, so the call's URL matches the docs. A
 `--body` switches the method to POST (it also accepts `@file` or `-` for stdin).
 
+`--form` sends a `multipart/form-data` body to an endpoint that takes one, such
+as an upload, one part per `--form`, in the order given and under the name you
+give it: the field names in the endpoint's docs. `--form name=@path` is a file
+part, carrying the file's bytes as they are on disk, its name, and a content type
+from its extension (`image/png`, `image/jpeg`, `image/gif`, `image/webp`,
+`application/pdf`, `text/plain` for `.txt` and `.log`, `text/markdown` for `.md`,
+`application/json` for `.json` and `.har`, `application/x-ndjson` for `.jsonl`,
+`text/csv`, `application/zip`; `application/octet-stream` for any other).
+Everything after `=@` is the path, as typed. `--form name=value` is a text part;
+the value is everything after the first `=`, may be empty, and can't start with
+`@`, which always means a file. A name can be given more than once, for two files
+under one name. A form is a POST too unless `--method` names another, and it is
+the whole body, so it can't go with `--body` or with `GET`. A field with no `=` or
+no name, and a file that is missing, can't be read or is a directory, are usage
+errors (exit 2) before anything is sent; so is `@-`, since a file is never read
+from stdin. The size limit is the endpoint's.
+
 ```sh
 reply api /v3/whoami                          # your identity + team
 reply api /v3/sequences                       # list sequences
@@ -675,20 +692,26 @@ reply api /v3/contacts --pretty               # list contacts, indented
 reply api /v3/sequences/12345                 # one sequence by id
 reply api /v3/contacts --body @contact.json   # create a contact (POST; body schema per the docs)
 echo '<json>' | reply api /v3/contacts --body -   # body from stdin
+reply api /v3/support/requests/CS-1234/attachments --form file=@shot.png   # add a file to a support request
+reply api /v3/voices --form audioFile=@sample.mp3 --form 'name=Sales voice' --form languageCode=en   # a file and two texts
 reply api /v3/whoami --verbose                # full request/response on stderr
 ```
 
 It prints `{ "code": <status>, "data": <body> }` and exits non-zero on HTTP
 `>= 400`. On a team/user-resolution conflict it adds a short fix-it hint on
 stderr. Add `--verbose` for a full request/response trace on stderr with
-credentials redacted; stdout stays the plain JSON, so pipes keep working.
+credentials redacted; stdout stays the plain JSON, so pipes keep working. The
+trace shows each part of a form on a line of its own, a file by its name, file
+name, content type and size, a text by its name and size, never a file's bytes or
+a text's value.
 
 A write through `reply api` (POST, PUT, PATCH, DELETE) is never resent on a 5xx or on a
 connection that broke after sending. That last case exits 3: the write may have happened. `reply api`
 goes by the method alone, so this includes a POST that only reads, such as the `…/filter` calls; run
 it again yourself if it failed. A `429` is waited out only when `Retry-After` asks for 3 seconds or
 less; a longer one is printed as the `429` it is, and so is one whose body names a `reference` or a
-daily, weekly or active contacts limit.
+daily, weekly or active contacts limit. A form is a write like any other, and when it is sent
+again (it never connected, or met a short `429`) every part goes again whole.
 
 ### Windows: Git Bash rewrites the path
 

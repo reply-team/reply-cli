@@ -34,11 +34,23 @@ const TLS_HANDSHAKE_CODES = [
     'UNABLE_TO_DECRYPT_CERT_SIGNATURE', 'UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY', 'INVALID_CA', 'HOSTNAME_MISMATCH',
 ];
 
+// One part of a multipart/form-data body: a text, or a file's bytes with its name and type.
+type Form_part =
+    | {name: string; value: string}
+    | {name: string; file_name: string; content_type: string; bytes: Uint8Array<ArrayBuffer>};
+// A part as the trace shows it: its size in bytes in place of its content.
+type Form_part_view =
+    | {name: string; size: number}
+    | {name: string; file_name: string; content_type: string; size: number};
+
 type Request_opts = {
     headers?: Record<string, string>;   // extra request headers (e.g. X-TEAM-ID)
     kind?: Call_kind;                   // default: GET is a read, any other method a write
     signal?: AbortSignal;               // ends the request, and its retries, when it aborts
 };
+
+// request_raw alone sends a form, in place of a JSON body.
+type Raw_request_opts = Request_opts & {form?: Form_part[]};
 
 const hint_for = (status: number): string | undefined=>{
     switch (status)
@@ -62,6 +74,28 @@ const sleep = (ms: number): Promise<void>=>new Promise(resolve=>setTimeout(resol
 // the base or a missing leading slash on the endpoint (a query string rides along).
 const join_url = (base: string, endpoint: string): string=>
     `${base.replace(/\/+$/, '')}/${endpoint.replace(/^\/+/, '')}`;
+
+// A FormData is serialized afresh by each fetch, so the same one can be sent again on a retry. Its Content-Type is
+// left to fetch, which writes it with the boundary it chose.
+const form_of = (parts: Form_part[]): FormData=>{
+    const form = new FormData();
+    for (const p of parts)
+    {
+        if ('bytes' in p)
+        {
+            form.append(p.name, new Blob([p.bytes], {type: p.content_type}), p.file_name);
+        }
+        else
+        {
+            form.append(p.name, p.value);
+        }
+    }
+    return form;
+};
+
+const described = (p: Form_part): Form_part_view=>('bytes' in p
+    ? {name: p.name, file_name: p.file_name, content_type: p.content_type, size: p.bytes.byteLength}
+    : {name: p.name, size: Buffer.byteLength(p.value)});
 
 const headers_to_object = (h: Headers): Record<string, string>=>{
     const o: Record<string, string> = {};
@@ -240,8 +274,8 @@ type Raw_response = {
     data: unknown;
     response_headers: Record<string, string>;
     // The request as sent — Authorization pre-redacted so the raw token never
-    // leaves this function (used by `api --verbose`).
-    request: {method: string; url: string; headers: Record<string, string>; body?: string};
+    // leaves this function (used by `api --verbose`). A form's parts are described, never copied.
+    request: {method: string; url: string; headers: Record<string, string>; body?: string; form?: Form_part_view[]};
 };
 
 // Like `request`, but returns {status, data, …} for ANY final HTTP status instead
@@ -253,25 +287,31 @@ const request_raw = async(
     method: string,
     endpoint: string,
     body?: unknown,
-    opts: Request_opts = {},
+    opts: Raw_request_opts = {},
 ): Promise<Raw_response>=>{
     const url = join_url(base_url, endpoint);
+    const {form} = opts;
     const headers: Record<string, string> = {
         'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json',
+        ...(form ? {} : {'Content-Type': 'application/json'}),
         'User-Agent': user_agent(),
         ...(opts.headers ?? {}),
     };
-    const body_str = body !== undefined ? JSON.stringify(body) : undefined;
+    const body_str = body !== undefined && !form ? JSON.stringify(body) : undefined;
     const init: RequestInit = {method, headers, ...(opts.signal ? {signal: opts.signal} : {})};
-    if (body_str !== undefined)
+    if (form)
+    {
+        init.body = form_of(form);
+    }
+    else if (body_str !== undefined)
     {
         init.body = body_str;
     }
-    const request_view = {
+    const request_view: Raw_response['request'] = {
         method, url,
         headers: {...headers, Authorization: `Bearer ${REDACTED}`},
         ...(body_str !== undefined ? {body: body_str} : {}),
+        ...(form ? {form: form.map(described)} : {}),
     };
     const {res, text} = await send(url, init, kind_of(method, opts));
     return {
@@ -294,4 +334,4 @@ const create_client = (
 });
 
 export {request, get, request_raw, create_client, parse_retry_after, failure_detail, sleep};
-export type {Request_opts, Client, Raw_response, Call_kind};
+export type {Request_opts, Client, Raw_response, Call_kind, Form_part};

@@ -1,12 +1,15 @@
 import {describe, it, expect, beforeEach, afterEach, vi} from 'vitest';
+import {spawn} from 'child_process';
 import fs from 'fs';
+import http from 'http';
 import os from 'os';
 import path from 'path';
+import type {AddressInfo} from 'net';
 
 const mock_fetch = vi.fn();
 vi.stubGlobal('fetch', mock_fetch);
 
-import {handle_api, read_body_arg, assert_api_path} from '../../commands/api';
+import {handle_api, read_body_arg, assert_api_path, content_type_of} from '../../commands/api';
 import {UsageError, Unknown_outcome_error} from '../../utils/errors';
 import type {Cli_context} from '../../context';
 import type {CredentialStore, Api_key_record} from '../../credentials/types';
@@ -138,6 +141,235 @@ describe('handle_api', ()=>{
             .rejects.toBeInstanceOf(Unknown_outcome_error);
         expect(mock_fetch).toHaveBeenCalledTimes(1);
     });
+});
+
+// Bytes a text read would change: a PNG signature (CR LF, a lone LF, a DOS EOF), a NUL, bytes that are not UTF-8, and
+// a line that looks like a multipart boundary.
+const BINARY = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0xc3, 0x28, 0x0d, 0x0a, 0x2d, 0x2d, 0x78]);
+
+const write_file = (name: string, bytes: Buffer | string = BINARY): string=>{
+    const f = path.join(dir, name);
+    fs.writeFileSync(f, bytes);
+    return f;
+};
+
+// A credential store that says whether the credential was asked for.
+const watched_ctx = ()=>{
+    const get = vi.fn(async()=>api_key_record);
+    const c: Cli_context = {...ctx(), store: {get, set: async()=>{}, remove: async()=>true, keys: async()=>['dev']}};
+    return {c, credential_read: ()=>get.mock.calls.length > 0};
+};
+
+const sent_init = (i = 0)=>mock_fetch.mock.calls[i][1] as RequestInit & {headers: Record<string, string>};
+
+describe('handle_api --form', ()=>{
+    // Catches a field read with a name the CLI chose, parts out of their order or merged under one name, a file read
+    // as text (bytes changed), a lost file name or type, a path cut at a ';' as curl's suffixes would cut it, a value cut
+    // at its second '=', an empty value dropped, and a Content-Type of the CLI's own that would hide fetch's boundary.
+    it('sends each field as a part, in the order given: name=@path a file with its bytes, base name and type, '
+        + 'name=value a text; as a POST with no Content-Type of its own', async()=>{
+        mock_fetch.mockResolvedValue(res({id: 119857}, 201));
+        const shot = write_file('shot.png');
+        const notes = write_file('log;filename=other.txt', 'line one\n');
+        const {out} = await capture(()=>handle_api('/v3/support/requests/CS-1234/attachments', {form: [
+            `file=@${shot}`, 'note=a=b', `file=@${notes}`, 'empty=', 'label=café',
+        ]}, ctx(), {}));
+        const init = sent_init();
+        expect(init.method).toBe('POST');
+        expect(Object.keys(init.headers).map(k=>k.toLowerCase())).not.toContain('content-type');
+        const form = init.body as FormData;
+        expect([...form.keys()]).toEqual(['file', 'note', 'file', 'empty', 'label']);
+        const [first, second] = form.getAll('file') as File[];
+        expect([first.name, first.type]).toEqual(['shot.png', 'image/png']);
+        expect(Buffer.from(await first.arrayBuffer())).toEqual(BINARY);
+        expect([second.name, second.type]).toEqual(['log;filename=other.txt', 'text/plain']);
+        expect(Buffer.from(await second.arrayBuffer()).toString()).toBe('line one\n');
+        expect([form.get('note'), form.get('empty'), form.get('label')]).toEqual(['a=b', '', 'café']);
+        expect(new Request('http://127.0.0.1/', {method: 'POST', body: form}).headers.get('content-type'))
+            .toMatch(/^multipart\/form-data; boundary=\S+$/);
+        expect(JSON.parse(out)).toEqual({code: 201, data: {id: 119857}});
+    });
+
+    it('takes the method from --method', async()=>{
+        mock_fetch.mockResolvedValue(res({}, 200));
+        await capture(()=>handle_api('/x', {form: [`file=@${write_file('a.txt', 'hi')}`], method: 'put'}, ctx(), {}));
+        expect(sent_init().method).toBe('PUT');
+        expect(sent_init().body).toBeInstanceOf(FormData);
+    });
+
+    // Catches a request spent, or a credential refreshed, on a call that could never be right, whichever field is
+    // the wrong one.
+    it.each([
+        ['a field with no =', ()=>[{form: ['note=hi', 'shot.png']}, "'shot.png'"] as const],
+        ['a field with no name', ()=>[{form: ['=hi']}, "'=hi'"] as const],
+        ['a missing file', ()=>[{form: ['note=hi', `file=@${path.join(dir, 'missing.png')}`]}, path.join(dir, 'missing.png')] as const],
+        ['a directory', ()=>[{form: [`file=@${write_file('a.png')}`, `other=@${dir}`]}, dir] as const],
+        ['@- (stdin)', ()=>[{form: ['file=@-']}, 'file=@-'] as const],
+        ['--body beside it', ()=>[{form: [`file=@${write_file('a.png')}`], body: '{"a":1}'}, '--body'] as const],
+        ['--method GET', ()=>[{form: ['note=hi'], method: 'get'}, 'GET'] as const],
+    ])('refuses %s: exit 2, usage.api, naming it, before the credential and any request', async(_name, given)=>{
+        const [opts, named] = given();
+        const {c, credential_read} = watched_ctx();
+        const err = await handle_api('/x', opts, c, {}).catch(e=>e);
+        expect(err).toBeInstanceOf(UsageError);
+        expect([err.exit_code, err.code]).toEqual([2, 'usage.api']);
+        expect(err.message).toContain(named);
+        expect(credential_read()).toBe(false);
+        expect(mock_fetch).not.toHaveBeenCalled();
+    });
+
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+        'refuses a file it cannot read, with the system\'s reason as the hint', async()=>{
+            const f = write_file('locked.png');
+            fs.chmodSync(f, 0o000);
+            const {c, credential_read} = watched_ctx();
+            const err = await handle_api('/x', {form: ['note=hi', `file=@${f}`]}, c, {}).catch(e=>e);
+            expect(err).toBeInstanceOf(UsageError);
+            expect([err.exit_code, err.code]).toEqual([2, 'usage.api']);
+            expect(err.message).toContain(f);
+            expect(err.hint).toMatch(/EACCES/);
+            expect(credential_read()).toBe(false);
+            expect(mock_fetch).not.toHaveBeenCalled();
+        });
+
+    // Catches a trace that prints a file's bytes or a text's value (either may be private), and parts merged or out of
+    // their order on the way to the trace.
+    it('--verbose shows each part on a line of its own, in order: a file by its name, file name, type and size, a '
+        + 'text by its name and size; never a file\'s bytes or a text\'s value', async()=>{
+        mock_fetch.mockResolvedValue(res({id: 1}, 201));
+        const f = write_file('notes.log', 'PRIVATE-LINE-OF-THE-FILE\n');
+        const {err} = await capture(()=>handle_api('/x', {form: [`file=@${f}`, 'note=PRIVATE-VALUE', 'label=café']}, ctx(),
+            {verbose: true}));
+        expect(err).toContain('> POST https://api/x');
+        expect(err).toContain([
+            '> multipart/form-data: part "file", file "notes.log", text/plain, 25 bytes',
+            '> multipart/form-data: part "note", text, 13 bytes',
+            '> multipart/form-data: part "label", text, 5 bytes',
+        ].join('\n'));
+        expect(err).not.toContain('PRIVATE');
+        expect(err).not.toContain('café');
+        expect(err).not.toMatch(/^> content-type/im);
+    });
+
+    it('a form that got a 503 is printed once and exits 1; one whose answer was lost exits 3', async()=>{
+        mock_fetch.mockResolvedValue(res({title: 'Service Unavailable'}, 503));
+        const {out} = await capture(()=>handle_api('/x', {form: [`file=@${write_file('a.png')}`]}, ctx(), {}));
+        expect(JSON.parse(out).code).toBe(503);
+        expect(process.exitCode).toBe(1);
+        expect(mock_fetch).toHaveBeenCalledTimes(1);
+        mock_fetch.mockReset();
+        mock_fetch.mockRejectedValue(Object.assign(new TypeError('fetch failed'),
+            {cause: Object.assign(new Error('ECONNRESET'), {code: 'ECONNRESET'})}));
+        const err = await handle_api('/x', {form: [`file=@${write_file('a.png')}`]}, ctx(), {}).catch(e=>e);
+        expect(err).toBeInstanceOf(Unknown_outcome_error);
+        expect(err.exit_code).toBe(3);
+        expect(mock_fetch).toHaveBeenCalledTimes(1);
+    });
+
+    // Catches a call without the new option that changed on the wire: the JSON calls keep their type and body.
+    it('a call without --form is sent as before: the CLI\'s three headers, application/json, the JSON text', async()=>{
+        mock_fetch.mockResolvedValue(res({id: 1}, 201));
+        await capture(()=>handle_api('/v3/contacts', {body: '{"email":"a@b.co"}'}, ctx(), {teamId: '7'}));
+        expect(Object.keys(sent_init().headers)).toEqual(['Authorization', 'Content-Type', 'User-Agent', 'X-TEAM-ID']);
+        expect(sent_init().headers['Content-Type']).toBe('application/json');
+        expect(sent_init().body).toBe('{"email":"a@b.co"}');
+    });
+});
+
+describe('content_type_of', ()=>{
+    it.each([
+        ['shot.png', 'image/png'], ['SHOT.PNG', 'image/png'], ['a.jpg', 'image/jpeg'], ['a.jpeg', 'image/jpeg'],
+        ['a.gif', 'image/gif'], ['a.webp', 'image/webp'], ['a.pdf', 'application/pdf'], ['a.txt', 'text/plain'],
+        ['a.log', 'text/plain'], ['a.md', 'text/markdown'], ['a.json', 'application/json'], ['a.har', 'application/json'],
+        ['a.jsonl', 'application/x-ndjson'], ['a.csv', 'text/csv'], ['a.zip', 'application/zip'],
+        ['a.bin', 'application/octet-stream'], ['Makefile', 'application/octet-stream'], ['.png', 'application/octet-stream'],
+    ])('%s is %s', (name, type)=>{
+        expect(content_type_of(name)).toBe(type);
+    });
+});
+
+// The built CLI and Node's own fetch, with no stub: what a listener on 127.0.0.1 receives is read the way a server
+// reads it, by a real multipart/form-data parser (Node's own Response.formData over the bytes and the Content-Type that
+// arrived). It catches what a stub can't: a JSON Content-Type left on the form, a missing boundary, a part a server
+// can't parse, bytes changed on the way, parts under the wrong names or out of their order, and a body that can't be
+// sent a second time.
+describe('the built CLI sends a form that a server reads as it was sent', ()=>{
+    const CLI = path.resolve(__dirname, '..', '..', '..', 'dist', 'index.js');
+
+    type Arrived = {method?: string; url?: string; headers: http.IncomingHttpHeaders; body: Buffer};
+
+    const listen = async(answers: [number, Record<string, string>, unknown][])=>{
+        const arrived: Arrived[] = [];
+        const server = http.createServer((req, res_)=>{
+            const chunks: Buffer[] = [];
+            req.on('data', (c: Buffer)=>chunks.push(c));
+            req.on('end', ()=>{
+                arrived.push({method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks)});
+                const [status, headers, body] = answers[Math.min(arrived.length, answers.length) - 1];
+                res_.writeHead(status, {'Content-Type': 'application/json', ...headers});
+                res_.end(JSON.stringify(body));
+            });
+        });
+        await new Promise<void>(resolve=>server.listen(0, '127.0.0.1', resolve));
+        const {port} = server.address() as AddressInfo;
+        return {url: `http://127.0.0.1:${port}`, arrived, close: ()=>new Promise<void>(r=>server.close(()=>r()))};
+    };
+
+    const parsed = async(a: Arrived): Promise<[string, File | string][]>=>{
+        const form = await new Response(new Uint8Array(a.body), {headers: {'content-type': a.headers['content-type'] ?? ''}}).formData();
+        return [...form.entries()];
+    };
+
+    const run_cli = (args: string[], env: NodeJS.ProcessEnv): Promise<{code: number | null; stdout: string; stderr: string}>=>
+        new Promise(resolve=>{
+            const child = spawn(process.execPath, [CLI, ...args], {env, stdio: ['ignore', 'pipe', 'pipe']});
+            let stdout = '';
+            let stderr = '';
+            child.stdout.on('data', c=>{ stdout += c; });
+            child.stderr.on('data', c=>{ stderr += c; });
+            child.on('close', code=>resolve({code, stdout, stderr}));
+        });
+
+    it('two files under their own names and two texts, each with its name, order, file name, type, bytes or value, '
+        + 'sent again whole after a short 429', async()=>{
+        expect(fs.existsSync(CLI), `${CLI} is missing: run \`npm run build\` first`).toBe(true);
+        const fake = await listen([[429, {'Retry-After': '0'}, {title: 'Too Many Requests'}], [201, {}, {id: 119857}]]);
+        try {
+            fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({profiles: {local: {api_base: fake.url}}}));
+            const env: NodeJS.ProcessEnv = {
+                ...Object.fromEntries(Object.entries(process.env).filter(([name])=>!name.startsWith('REPLY_'))),
+                REPLY_CONFIG_DIR: dir, REPLY_PROFILE: 'local', REPLY_NO_UPDATE_CHECK: '1',
+                HOME: dir, USERPROFILE: dir, APPDATA: dir, XDG_CONFIG_HOME: dir,
+            };
+            const shot = write_file('shot.png');
+            const notes = write_file('notes.txt', 'first line\nsecond: ünïcode\n');
+            const r = await run_cli(['--json', '-k', 'made-up-key', 'api', '/v3/support/requests/CS-1234/attachments',
+                '--form', `file=@${shot}`, '--form', 'name=Sales voice', '--form', `notes=@${notes}`, '--form', 'languageCode=en'], env);
+            expect(r.code, r.stderr).toBe(0);
+            expect(JSON.parse(r.stdout)).toEqual({code: 201, data: {id: 119857}});
+            expect(fake.arrived).toHaveLength(2);
+            // The parser below is undici, which also wrote the form and undoes its own escapes: the file part's own
+            // lines, as a strict server reads them, are pinned on the raw bytes.
+            expect(fake.arrived[0].body.toString('latin1'))
+                .toContain('Content-Disposition: form-data; name="file"; filename="shot.png"\r\nContent-Type: image/png\r\n\r\n');
+            for (const a of fake.arrived)
+            {
+                expect([a.method, a.url]).toEqual(['POST', '/v3/support/requests/CS-1234/attachments']);
+                expect(a.headers.authorization).toBe('Bearer made-up-key');
+                expect(a.headers['content-type']).toMatch(/^multipart\/form-data; boundary=\S+$/);
+                const entries = await parsed(a);
+                expect(entries.map(([name])=>name)).toEqual(['file', 'name', 'notes', 'languageCode']);
+                const [[, png], [, voice], [, txt], [, language]] = entries as [string, File][];
+                expect([png.name, png.type]).toEqual(['shot.png', 'image/png']);
+                expect(Buffer.from(await png.arrayBuffer())).toEqual(BINARY);
+                expect([txt.name, txt.type]).toEqual(['notes.txt', 'text/plain']);
+                expect(Buffer.from(await txt.arrayBuffer())).toEqual(fs.readFileSync(notes));
+                expect([voice, language]).toEqual(['Sales voice', 'en']);
+            }
+        } finally {
+            await fake.close();
+        }
+    }, 30_000);
 });
 
 describe('assert_api_path', ()=>{
