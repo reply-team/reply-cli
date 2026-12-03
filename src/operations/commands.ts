@@ -1,7 +1,7 @@
 import {Command, Option} from 'commander';
 import {PROGRAM_NAME} from '../config';
 import {build_context} from '../context';
-import {read_op_globals} from './options';
+import {read_op_globals, collect} from './options';
 import {add_contact_options, CONTACT_FORMS, CONTACT_HELP} from './contact-input';
 import {handle_sequence_get, handle_sequence_contacts, handle_sequence_stats} from './sequence-read';
 import {handle_sequence_list, handle_sequence_create} from './sequence-by-name';
@@ -929,8 +929,6 @@ const SEARCH_STATUSES = 'Statuses: inProgress, finished (the count asked for was
 const FILTERS_HELP = '--filters is Reply\'s filter object as the API documents it (jobTitles, departments, seniorities, contactLocations,\n'
     + 'industries, companyLocations, companySizes, accountKeywords, …), passed on untouched: inline JSON, @file, or - for\n'
     + 'stdin. Reply checks the values, never against the filter-value lists: they are free text.\n';
-
-const collect = (value: string, previous: string[]): string[]=>[...previous, value];
 
 live_data_command.command('preview')
     .option('--filters <json>', 'Reply\'s filters: inline JSON, @file, or - for stdin')

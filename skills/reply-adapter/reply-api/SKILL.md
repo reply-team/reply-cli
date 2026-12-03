@@ -6,7 +6,7 @@ description: >
   Use before calling any non-trivial v3 endpoint, when choosing an endpoint for a task,
   or when an API call fails and needs interpretation.
 metadata:
-  version: 1.6.0
+  version: 1.7.0
   pack: reply-adapter
   category: execution
   maturity: reviewed
@@ -59,6 +59,19 @@ per-page `.md` fetches; the spec is large.
 ### Conventions
 
 - REST, plural nouns: `GET` read, `POST` create, `PATCH` update, `DELETE` remove; JSON bodies.
+- **Forms and uploads:** an endpoint whose page takes `multipart/form-data` gets each field the
+  page names through one `--form` of `reply api`, under that name: `--form <field>=@<local path>`
+  for a file (the bytes unchanged, the file's name, and a content type from its extension),
+  `--form <field>=<text>` for a text. A support request's attachment is
+  `reply api /v3/support/requests/{id}/attachments --form file=@shot.png`; a voice is
+  `reply api /v3/voices --form audioFile=@sample.mp3 --form 'name=Sales voice' --form languageCode=en`.
+  A value that starts with `@` is read as a path and that file is sent, so check the first character
+  of any text you did not write: such a text can't go as a form text. The page's own limits (size,
+  count) are checked by Reply, not the CLI.
+- **Request headers:** a header a page names, such as the `Idempotency-Key` of
+  `POST /v3/sequences`, goes as `reply api <path> --header 'Idempotency-Key: <key>'` (repeat
+  `--header` for more). The credential, team and user headers are never set this way: they come
+  from the sign-in, `--team-id`, `--user-id` and `--user-email`.
 - **Errors** are RFC 9457 `application/problem+json` with a stable `code` slug
   (`<resource>.<variant>`, e.g. `webHook.invalidEvent`). Validation 400s add an `errors[]` array
   with JSON Pointers to the offending fields — read them, fix, retry once.
@@ -214,6 +227,9 @@ skill's confirmation rules — especially anything that sends messages or starts
 
 ## Changelog
 
+- 1.7.0 (2026-12-03): *Conventions* says how an endpoint that takes `multipart/form-data` gets its
+  files and texts, one `reply api --form` per field under the name the page gives it, and how a
+  request header the docs name is sent, `reply api --header`.
 - 1.6.0 (2026-11-23): *Direct sends* says how to send an email as a follow-up in an earlier direct
   email's thread with `--follows`, and what `follows.not_available` means.
 - 1.5.1 (2026-11-05): *Conventions* and the error table say that a 429 naming a `reference` or

@@ -170,6 +170,42 @@ describe('utils/client', ()=>{
             const {request_raw} = await import('../../utils/client');
             expect((await request_raw(BASE, 'tok', 'GET', '/x')).status).toBe(200);
         });
+        // Catches the work commands' calls changing on the wire: every one goes through here.
+        it('sends a JSON body as before: Authorization, Content-Type application/json and User-Agent, in that order', async()=>{
+            mock_fetch.mockResolvedValue(json_res({id: 1}, 201));
+            const {request_raw} = await import('../../utils/client');
+            const r = await request_raw(BASE, 'tok', 'POST', '/x', {a: 1}, {headers: {'X-TEAM-ID': '7'}});
+            const [, init] = mock_fetch.mock.calls[0];
+            expect(Object.keys(init.headers)).toEqual(['Authorization', 'Content-Type', 'User-Agent', 'X-TEAM-ID']);
+            expect(init.headers['Content-Type']).toBe('application/json');
+            expect(init.body).toBe('{"a":1}');
+            expect(r.request).toEqual({method: 'POST', url: `${BASE}/x`, headers: {...init.headers, Authorization: 'Bearer ••••••••'},
+                body: '{"a":1}'});
+        });
+        // Catches a form sent with the JSON Content-Type, which hides the boundary fetch writes, parts out of their
+        // order, and a trace that would carry a file's bytes or a text's value.
+        it('sends a form of its parts in their order, leaves Content-Type to fetch, and keeps each part\'s description, '
+            + 'not its bytes or value, for the trace', async()=>{
+            mock_fetch.mockResolvedValue(json_res({id: 1}, 201));
+            const {request_raw} = await import('../../utils/client');
+            const bytes = new Uint8Array([0, 255, 13, 10]);
+            const r = await request_raw(BASE, 'tok', 'POST', '/x', undefined, {form: [
+                {name: 'audioFile', file_name: 'a.bin', content_type: 'application/octet-stream', bytes},
+                {name: 'name', value: 'Sales voice'},
+            ]});
+            const [, init] = mock_fetch.mock.calls[0];
+            expect(Object.keys(init.headers)).toEqual(['Authorization', 'User-Agent']);
+            const form = init.body as FormData;
+            expect([...form.keys()]).toEqual(['audioFile', 'name']);
+            const part = form.get('audioFile') as File;
+            expect([part.name, part.type, new Uint8Array(await part.arrayBuffer())]).toEqual(['a.bin', 'application/octet-stream', bytes]);
+            expect(form.get('name')).toBe('Sales voice');
+            expect(r.request.body).toBeUndefined();
+            expect(r.request.form).toEqual([
+                {name: 'audioFile', file_name: 'a.bin', content_type: 'application/octet-stream', size: 4},
+                {name: 'name', size: 11},
+            ]);
+        });
         it('throws RuntimeError on network failure after retries', async()=>{
             instant_timers();
             mock_fetch.mockRejectedValue(new TypeError('fetch failed'));
@@ -238,6 +274,43 @@ describe('utils/client', ()=>{
             expect(err).toBeInstanceOf(RuntimeError);
             expect(err.code).toBe('network');
             expect(mock_fetch).toHaveBeenCalledTimes(4);
+        });
+
+        describe('a form is a write whose body can be sent again', ()=>{
+            const BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+            const form = [{name: 'file', file_name: 'shot.png', content_type: 'image/png', bytes: BYTES}, {name: 'note', value: 'hi'}];
+            const sent = async(i: number)=>{
+                const body = mock_fetch.mock.calls[i][1].body as FormData;
+                return [new Uint8Array(await (body.get('file') as File).arrayBuffer()), body.get('note')];
+            };
+
+            // Catches a form resent with a body already spent: the second attempt must carry every part whole.
+            it.each([
+                ['never connected', ()=>mock_fetch.mockRejectedValueOnce(net_error('ECONNREFUSED'))],
+                ['met a short 429', ()=>mock_fetch.mockResolvedValueOnce(err_res(429, '', {'Retry-After': '1'}))],
+            ])('one that %s is sent again whole', async(_name, first)=>{
+                instant_timers();
+                first();
+                mock_fetch.mockResolvedValueOnce(json_res({id: 1}, 201));
+                const {request_raw} = await import('../../utils/client');
+                expect((await request_raw(BASE, 'tok', 'POST', '/x', undefined, {form})).status).toBe(201);
+                expect(mock_fetch).toHaveBeenCalledTimes(2);
+                expect(await sent(0)).toEqual([BYTES, 'hi']);
+                expect(await sent(1)).toEqual([BYTES, 'hi']);
+            });
+
+            it('one that got a 503 is not resent, and one whose answer was lost is an unknown outcome', async()=>{
+                instant_timers();
+                mock_fetch.mockResolvedValue(err_res(503));
+                const {request_raw} = await import('../../utils/client');
+                expect((await request_raw(BASE, 'tok', 'POST', '/x', undefined, {form})).status).toBe(503);
+                expect(mock_fetch).toHaveBeenCalledTimes(1);
+                mock_fetch.mockReset();
+                mock_fetch.mockRejectedValue(net_error('ECONNRESET'));
+                const err = await request_raw(BASE, 'tok', 'POST', '/x', undefined, {form}).catch(e=>e);
+                expect(err).toBeInstanceOf(Unknown_outcome_error);
+                expect(mock_fetch).toHaveBeenCalledTimes(1);
+            });
         });
 
         it('a POST marked as a read is retried on a 503', async()=>{

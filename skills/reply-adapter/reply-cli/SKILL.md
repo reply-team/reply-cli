@@ -6,7 +6,7 @@ description: >
   Use when executing any Reply.io operation from a shell, setting up authentication,
   or when another Reply skill needs commands executed.
 metadata:
-  version: 1.5.1
+  version: 1.6.0
   pack: reply-adapter
   category: execution
   maturity: reviewed
@@ -112,13 +112,30 @@ reply api /v3/sequences                       # list sequences
 reply api /v3/contacts --pretty               # indented output
 reply api /v3/contacts --body @contact.json   # a body switches the method to POST
 echo '<json>' | reply api /v3/contacts --body -    # body from stdin
+reply api /v3/support/requests/CS-1234/attachments --form file=@shot.png   # upload a file (POST)
+reply api /v3/voices --form audioFile=@sample.mp3 --form 'name=Sales voice' --form languageCode=en
+reply api /v3/sequences --body @sequence.json --header 'Idempotency-Key: 3f9c1e'   # a header of yours
 reply api /v3/whoami --verbose                # full request/response trace on stderr, creds redacted
 ```
 
 Rules: the path is used **exactly as written in the API docs** (starts with `/v3`; query string
 goes in the path). `--method GET|POST|PUT|PATCH|DELETE` overrides the default. Output is always
 `{"code": <http status>, "data": <body>}` on stdout — check `code` yourself; stdout stays clean
-for piping. Transient failures (429/5xx) retry automatically honoring `Retry-After`, except a 429
+for piping. `--form` is for an endpoint whose docs take `multipart/form-data`: one `--form` per
+field the docs name, under that name, in order. `--form <name>=@<path>` sends a file's bytes
+unchanged, with its name and a content type from its extension (give the full path: the shell
+doesn't expand a `~` after `=@`); `--form <name>=<text>` sends a text. A value that starts with
+`@` is read as a path and that file is sent, so check the first character of any text you did
+not write: such a text can't go as a form text. A form is a POST unless `--method` says
+otherwise, and it is the whole body, so never with `--body` or `GET`; a field with no `=` or no
+name, a file that is missing, unreadable or a directory, and `@-` exit 2 before anything is sent.
+`--header 'Name: value'` adds a request header, repeatable, for a header the endpoint's docs
+name, such as an `Idempotency-Key` on a create. It never sets a header the CLI sets itself
+(`Authorization`, `User-Agent`, `Content-Type`, `X-TEAM-ID`, `X-USER-ID`, `X-User-Email`: use
+`--api-key`, `--team-id`, `--user-id`, `--user-email`) nor the connection's own (`Host`,
+`Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `Expect`); those,
+a malformed line and a name given twice exit 2 before anything is sent.
+Transient failures (429/5xx) retry automatically honoring `Retry-After`, except a 429
 that names a `reference` or says a daily, weekly or active contacts limit was reached, which is
 never resent and comes back at once as the refusal it is.
 
@@ -172,6 +189,9 @@ explicit confirmation its Safety section requires.
 
 ## Changelog
 
+- 1.6.0 (2026-12-03): `reply api --form name=@path` and `--form name=value` send
+  `multipart/form-data`, one part per field under the name the endpoint's docs give, and
+  `reply api --header 'Name: value'` adds a request header; the rules for both.
 - 1.5.1 (2026-11-25): *Authentication* says which failed refresh needs a new sign-in: only
   `auth.refresh_failed`. After `rate_limited` or `reply.unavailable` the sign-in is kept and the
   command can run again.
